@@ -768,6 +768,18 @@ using llm_graph_cb = std::function<void(const llama_ubatch & ubatch, ggml_tensor
 
 class llm_graph_result;
 
+enum class llm_graph_error_code {
+    NONE,
+    XDNA_ATOMIC_BACKEND_UNAVAILABLE,
+    XDNA_ATOMIC_MAKER_UNAVAILABLE,
+    XDNA_ATOMIC_NODE_REJECTED,
+};
+
+struct llm_graph_error {
+    llm_graph_error_code code = llm_graph_error_code::NONE;
+    std::string message;
+};
+
 struct llm_graph_params {
     llm_arch arch = LLM_ARCH_UNKNOWN;
 
@@ -809,6 +821,7 @@ struct llm_graph_params {
 
     llm_graph_result * res;
 
+    std::shared_ptr<llm_graph_error> error;
     // return true if the "other" params would result in a graph with the same topology as with the current params
     //   having the same topology allows us to reuse the graph in some cases
     bool allow_reuse(const llm_graph_params & other) const {

@@ -22,6 +22,8 @@
 #include <numeric>
 #include <sstream>
 #include <string>
+#include <cstdlib>
+#include "ggml-backend.h"
 #include <unordered_set>
 
 // dedup helpers

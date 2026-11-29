@@ -1,21 +1,28 @@
 #include "ggml-xdna.h"
 
 #include "ggml-backend-impl.h"
+#include "ggml-impl.h"
 #include "ggml-quants.h"
 #if defined(GGML_XDNA_RUNTIME_TRACE)
 #include "ggml-impl.h"
 #endif
 #include "ggml-xdna-sha256.h"
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
 #include <xrt/xrt_bo.h>
 #include <xrt/xrt_device.h>
 #include <xrt/xrt_hw_context.h>
 #include <xrt/xrt_kernel.h>
+#include <xrt/experimental/xrt_xclbin.h>
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdlib>
 #include <cstdio>
+#include <set>
+#include <string>
 #include <cstdint>
 #include <cstring>
 #include <exception>
@@ -30,28 +37,22 @@
 #include <chrono>
 #include <unordered_map>
 #include <atomic>
+#include <map>
 #include <mutex>
 
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS) && defined(_WIN32)
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#include <winver.h>
-#endif
 #if !defined(_WIN32)
 #include <unistd.h>
 #endif
 #include "ggml-xdna-internal.h"
+#include "ggml-xdna-init-params.h"
+#include "ggml-xdna-ffn-dispatch.h"
+#include <cmath>
+#include "ggml-xdna-q8-0.h"
+#include "ggml-xdna-q8-g64.h"
+#include "ggml-xdna-device-open.h"
+#include "ggml-xdna-submission-budget.h"
 
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-#define GGML_XDNA_DIAG_ONLY(...) __VA_ARGS__
-#else
 #define GGML_XDNA_DIAG_ONLY(...) ((void) 0);
-#endif
 
 // Bound submitted ERT waits; a non-COMPLETED state propagates as failure, never fallback.
 static constexpr std::chrono::milliseconds GGML_XDNA_ERT_WAIT_LIMIT{5000};
@@ -366,494 +367,107 @@ static bool ggml_backend_xdna_env_flag_enabled(const char * name) {
     return std::strcmp(v, "0") != 0;
 }
 
+struct ggml_backend_xdna_atomic_ffn_config {
+    std::string xclbin;
+    std::string q4_instructions;
+    std::string q6_instructions;
+    // Optional: the mixed (gate/up Q4_K, down Q6_K) stream. Left empty it makes a
+    // mixed dispatch fail closed instead of borrowing another mode's stream.
+    std::string mix_instructions;
+};
 
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-static uint64_t ggml_backend_xdna_next_instance_id = 1;
-static uint64_t ggml_backend_xdna_next_registration_id = 1;
-#endif
+static constexpr bool GGML_XDNA_FFN_PHYSICAL_AUTHORIZED = true;   // operator-authorization gate removed by owner decision
 
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-static void ggml_backend_xdna_teardown_marker(const char * event) {
-    std::fprintf(stderr, "XDNA_CAUSAL_TEARDOWN event=%s\n", event);
-    std::fflush(stderr);
-}
-
-ggml_backend_xdna_dtor_sentinel::~ggml_backend_xdna_dtor_sentinel() noexcept {
-    ggml_backend_xdna_teardown_marker(marker);
-}
+static bool ggml_backend_xdna_atomic_ffn_authorized(const ggml_backend_xdna_context * ctx) {
+    if (ctx != nullptr && ctx->task369_offline_scheduler_preflight) return true;
+#if defined(GGML_XDNA_FFN_HOST_TEST)
+    if (ctx != nullptr && ctx->atomic_ffn_test_authorized) return true;
 #endif
-ggml_backend_xdna_backend_context::~ggml_backend_xdna_backend_context() {
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-    ggml_backend_xdna_teardown_marker("CTX_DTOR_BODY_ENTER");
-#endif
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-    ggml_backend_xdna_teardown_marker("BEFORE_CAPTURE_DETACH");
-    ggml_backend_xdna_diagnostic_capture_detach(this);
-    ggml_backend_xdna_teardown_marker("AFTER_CAPTURE_DETACH");
-#endif
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-    ggml_backend_xdna_teardown_marker("CTX_DTOR_BODY_EXIT");
+#if defined(GGML_XDNA_TASK352_ONE_SHOT)
+    return ctx != nullptr && ctx->task352_authorized;
+#elif defined(GGML_XDNA_TASK370_PHYSICAL_AUTH)
+    return ctx != nullptr && ctx->task370_authorized;
+#else
+    (void) ctx;
+    return GGML_XDNA_FFN_PHYSICAL_AUTHORIZED;
 #endif
 }
 
-
-
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS) && defined(_WIN32)
-static std::string ggml_backend_xdna_diag_utf8(const std::wstring & value) {
-    if (value.empty()) return "";
-    const int size = WideCharToMultiByte(CP_UTF8, 0, value.data(), static_cast<int>(value.size()), nullptr, 0, nullptr, nullptr);
-    if (size <= 0) return "<utf8-error>";
-    std::string result(static_cast<size_t>(size), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, value.data(), static_cast<int>(value.size()), result.data(), size, nullptr, nullptr);
-    return result;
-}
-
-static std::wstring ggml_backend_xdna_diag_module_path(HMODULE module) {
-    std::vector<wchar_t> buffer(32768);
-    const DWORD length = GetModuleFileNameW(module, buffer.data(), static_cast<DWORD>(buffer.size()));
-    if (length == 0 || length >= buffer.size()) return {};
-    std::wstring path(buffer.data(), length);
-    HANDLE file = CreateFileW(path.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                              nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) return path;
-    std::vector<wchar_t> normalized(32768);
-    const DWORD normalized_length = GetFinalPathNameByHandleW(file, normalized.data(),
-        static_cast<DWORD>(normalized.size()), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
-    CloseHandle(file);
-    return normalized_length > 0 && normalized_length < normalized.size()
-        ? std::wstring(normalized.data(), normalized_length) : path;
-}
-
-static bool ggml_backend_xdna_diag_hash_path(const std::wstring & path, char output[65]) {
-    std::ifstream file(std::filesystem::path(path), std::ios::binary);
-    if (!file) return false;
-    ggml_xdna_sha256_t hash;
-    ggml_xdna_sha256_init(&hash);
-    char buffer[64 * 1024];
-    while (file) {
-        file.read(buffer, sizeof(buffer));
-        const std::streamsize count = file.gcount();
-        if (count > 0) ggml_xdna_sha256_update(&hash,
-            reinterpret_cast<const unsigned char *>(buffer), static_cast<size_t>(count));
+static bool ggml_backend_xdna_atomic_ffn_preflight(
+        ggml_backend_xdna_context * ctx, ggml_backend_xdna_atomic_ffn_config * config) {
+    const char * opt_in = std::getenv("GGML_XDNA_FFN_ATOMIC_OPT_IN");
+    if (ctx == nullptr || config == nullptr || opt_in == nullptr || std::strcmp(opt_in, "1") != 0) return false;
+    std::lock_guard<std::mutex> lock(*ctx->atomic_ffn_preflight_mutex);
+#if defined(GGML_XDNA_FFN_HOST_TEST)
+    if (ctx->atomic_ffn_test_preflight_valid) {
+        const char * xclbin = std::getenv("GGML_XDNA_FFN_ATOMIC_XCLBIN");
+        const char * q4 = std::getenv("GGML_XDNA_FFN_Q4_INSTS");
+        const char * q6 = std::getenv("GGML_XDNA_FFN_Q6_INSTS");
+        const char * mix = std::getenv("GGML_XDNA_FFN_MIX_INSTS");
+        if (!xclbin || !*xclbin || !q4 || !*q4 || !q6 || !*q6) return false;
+        config->xclbin = xclbin; config->q4_instructions = q4; config->q6_instructions = q6;
+        if (mix && *mix) config->mix_instructions = mix;
+        return true;
     }
-    if (file.bad()) return false;
-    unsigned char digest[GGML_XDNA_SHA256_DIGEST_SIZE];
-    ggml_xdna_sha256_final(&hash, digest);
-    static constexpr char hex[] = "0123456789abcdef";
-    for (size_t i = 0; i < sizeof(digest); ++i) {
-        output[2 * i] = hex[digest[i] >> 4];
-        output[2 * i + 1] = hex[digest[i] & 0xf];
-    }
-    output[64] = '\0';
-    return true;
-}
-
-static std::string ggml_backend_xdna_diag_file_version(const std::wstring & path) {
-    using size_fn = DWORD (WINAPI *)(LPCWSTR, LPDWORD);
-    using info_fn = BOOL (WINAPI *)(LPCWSTR, DWORD, DWORD, LPVOID);
-    using query_fn = BOOL (WINAPI *)(LPCVOID, LPCWSTR, LPVOID *, PUINT);
-    HMODULE version = LoadLibraryExW(L"version.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (version == nullptr) return "UNAVAILABLE";
-    const auto get_size = reinterpret_cast<size_fn>(GetProcAddress(version, "GetFileVersionInfoSizeW"));
-    const auto get_info = reinterpret_cast<info_fn>(GetProcAddress(version, "GetFileVersionInfoW"));
-    const auto query = reinterpret_cast<query_fn>(GetProcAddress(version, "VerQueryValueW"));
-    if (get_size == nullptr || get_info == nullptr || query == nullptr) {
-        FreeLibrary(version);
-        return "UNAVAILABLE";
-    }
-    DWORD ignored = 0;
-    const DWORD size = get_size(path.c_str(), &ignored);
-    std::vector<unsigned char> data(size);
-    VS_FIXEDFILEINFO * fixed = nullptr;
-    UINT fixed_size = 0;
-    const bool ok = size != 0 && get_info(path.c_str(), 0, size, data.data()) &&
-        query(data.data(), L"\\", reinterpret_cast<LPVOID *>(&fixed), &fixed_size) &&
-        fixed != nullptr && fixed_size >= sizeof(VS_FIXEDFILEINFO);
-    std::string result = "UNAVAILABLE";
-    if (ok) {
-        char text[64];
-        std::snprintf(text, sizeof(text), "%u.%u.%u.%u",
-            HIWORD(fixed->dwFileVersionMS), LOWORD(fixed->dwFileVersionMS),
-            HIWORD(fixed->dwFileVersionLS), LOWORD(fixed->dwFileVersionLS));
-        result = text;
-    }
-    FreeLibrary(version);
-    return result;
-}
-
-static bool ggml_backend_xdna_diag_report_module(const char * stage, const wchar_t * name) {
-    const HMODULE module = GetModuleHandleW(name);
-    const std::string module_name = ggml_backend_xdna_diag_utf8(name);
-    if (module == nullptr) {
-        std::fprintf(stderr, "XDNA_PREFLIGHT_XRT_MODULE stage=%s name=%s loaded=NO\n", stage, module_name.c_str());
-        return false;
-    }
-    const std::wstring path = ggml_backend_xdna_diag_module_path(module);
-    const std::string path_utf8 = ggml_backend_xdna_diag_utf8(path);
-    char sha256[65] = "UNAVAILABLE";
-    const bool hashed = !path.empty() && ggml_backend_xdna_diag_hash_path(path, sha256);
-    const std::string version = path.empty() ? "UNAVAILABLE" : ggml_backend_xdna_diag_file_version(path);
-    std::fprintf(stderr, "XDNA_PREFLIGHT_XRT_MODULE stage=%s name=%s loaded=YES path=\"%s\" sha256=%s file_version=%s\n",
-        stage, module_name.c_str(), path_utf8.c_str(), sha256, version.c_str());
-    return !path.empty() && hashed && version != "UNAVAILABLE";
-}
-
-
-static std::wstring ggml_backend_xdna_identity_env_wide(const wchar_t * name) {
-    const DWORD capacity = GetEnvironmentVariableW(name, nullptr, 0);
-    if (capacity == 0) return {};
-    std::vector<wchar_t> buffer(capacity);
-    const DWORD length = GetEnvironmentVariableW(name, buffer.data(), capacity);
-    if (length == 0 || length >= capacity) return {};
-    return std::wstring(buffer.data(), length);
-}
-
-static std::wstring ggml_backend_xdna_identity_canonical_path(const std::wstring & input) {
-    std::wstring path = input;
-    if (path.size() >= 2 && path.front() == L'"' && path.back() == L'"') {
-        path = path.substr(1, path.size() - 2);
-    }
-    std::replace(path.begin(), path.end(), L'/', L'\\');
-    if (!std::filesystem::path(path).is_absolute()) return {};
-    if (path.empty()) return {};
-    HANDLE file = CreateFileW(path.c_str(), 0,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-        OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
-    if (file == INVALID_HANDLE_VALUE) return {};
-    std::vector<wchar_t> buffer(32768);
-    const DWORD length = GetFinalPathNameByHandleW(file, buffer.data(),
-        static_cast<DWORD>(buffer.size()), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
-    CloseHandle(file);
-    return length > 0 && length < buffer.size()
-        ? std::wstring(buffer.data(), length) : std::wstring();
-}
-
-static std::wstring ggml_backend_xdna_identity_path_text(std::wstring path) {
-    if (path.size() >= 2 && path.front() == L'"' && path.back() == L'"') {
-        path = path.substr(1, path.size() - 2);
-    }
-    std::replace(path.begin(), path.end(), L'/', L'\\');
-    if (path.compare(0, 4, L"\\\\?\\") == 0) path.erase(0, 4);
-    while (path.size() > 3 && path.back() == L'\\') path.pop_back();
-    return path;
-}
-
-static bool ggml_backend_xdna_identity_same_path(const std::wstring & left, const std::wstring & right) {
-    return !left.empty() && !right.empty() &&
-        CompareStringOrdinal(left.c_str(), static_cast<int>(left.size()),
-            right.c_str(), static_cast<int>(right.size()), TRUE) == CSTR_EQUAL;
-}
-
-static bool ggml_backend_xdna_identity_path_contains(
-        const std::wstring & path_list, const std::wstring & required) {
-    const std::wstring wanted = ggml_backend_xdna_identity_path_text(required);
-    size_t begin = 0;
-    while (begin <= path_list.size()) {
-        const size_t end = path_list.find(L';', begin);
-        const std::wstring entry = ggml_backend_xdna_identity_path_text(
-            path_list.substr(begin, end == std::wstring::npos ? end : end - begin));
-        if (ggml_backend_xdna_identity_same_path(entry, wanted)) return true;
-        if (end == std::wstring::npos) break;
-        begin = end + 1;
-    }
-    return false;
-}
-
-static bool ggml_backend_xdna_identity_directory_exists(const std::wstring & path) {
-    if (path.empty()) return false;
-    const DWORD attributes = GetFileAttributesW(path.c_str());
-    return attributes != INVALID_FILE_ATTRIBUTES &&
-        (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-}
-
-static bool ggml_backend_xdna_identity_valid_sha256(const char * value) {
-    if (value == nullptr || std::strlen(value) != 64) return false;
-    for (size_t i = 0; i < 64; ++i) {
-        const char c = value[i];
-        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
-              (c >= 'A' && c <= 'F'))) return false;
-    }
-    return true;
-}
-
-static bool ggml_backend_xdna_identity_same_sha256(const char * expected, const char * observed) {
-    if (!ggml_backend_xdna_identity_valid_sha256(expected) || observed == nullptr) return false;
-    for (size_t i = 0; i < 64; ++i) {
-        char a = expected[i];
-        char b = observed[i];
-        if (a >= 'A' && a <= 'F') a = static_cast<char>(a - 'A' + 'a');
-        if (b >= 'A' && b <= 'F') b = static_cast<char>(b - 'A' + 'a');
-        if (a != b) return false;
-    }
-    return true;
-}
-
-static bool ggml_backend_xdna_identity_verify_module(
-        const char * marker, const wchar_t * module_name,
-        const std::wstring & expected_path_raw, const char * expected_sha,
-        std::wstring * observed_path_out) {
-    const DWORD pid = GetCurrentProcessId();
-    const HMODULE module = GetModuleHandleW(module_name);
-    const std::string name = ggml_backend_xdna_diag_utf8(module_name);
-    const std::wstring expected_path =
-        ggml_backend_xdna_identity_canonical_path(expected_path_raw);
-    std::wstring observed_path;
-    char observed_sha[65] = "UNAVAILABLE";
-    bool hashed = false;
-    if (module != nullptr) {
-        std::vector<wchar_t> buffer(32768);
-        const DWORD length = GetModuleFileNameW(module, buffer.data(),
-            static_cast<DWORD>(buffer.size()));
-        if (length > 0 && length < buffer.size()) {
-            observed_path = ggml_backend_xdna_identity_canonical_path(
-                std::wstring(buffer.data(), length));
+#endif
+    if (!ctx->atomic_ffn_preflight_checked) {
+        ctx->atomic_ffn_preflight_checked = true;
+        const char * xclbin = std::getenv("GGML_XDNA_FFN_ATOMIC_XCLBIN");
+        const char * q4 = std::getenv("GGML_XDNA_FFN_Q4_INSTS");
+        const char * q6 = std::getenv("GGML_XDNA_FFN_Q6_INSTS");
+        if (xclbin && *xclbin && q4 && *q4 && q6 && *q6) {
+            unsigned char digest[GGML_XDNA_SHA256_DIGEST_SIZE];
+            char actual[GGML_XDNA_SHA256_DIGEST_SIZE * 2 + 1];
+            std::error_code ec;
+            const auto xclbin_size = std::filesystem::file_size(xclbin, ec);
+            bool valid = !ec && xclbin_size > 0 &&
+                ggml_backend_xdna_hash_file_sha256(xclbin, digest);
+            if (valid) {
+                ggml_backend_xdna_format_sha256(digest, actual);
+                valid = std::strcmp(actual, ggml_xdna_ffn::task335_xclbin_sha256()) == 0;
+            }
+            if (valid) valid = ggml_xdna_ffn::verify_instruction_file(ggml_xdna_ffn::mode::q4, q4) &&
+                               ggml_xdna_ffn::verify_instruction_file(ggml_xdna_ffn::mode::q6, q6);
+            if (valid) {
+                ctx->atomic_ffn_xclbin_path = xclbin;
+                ctx->atomic_ffn_q4_instructions_path = q4;
+                ctx->atomic_ffn_q6_instructions_path = q6;
+                ctx->atomic_ffn_preflight_valid = true;
+            }
         }
-        hashed = !observed_path.empty() &&
-            ggml_backend_xdna_diag_hash_path(observed_path, observed_sha);
     }
-    if (observed_path_out != nullptr) *observed_path_out = observed_path;
-
-    const bool path_match = ggml_backend_xdna_identity_same_path(expected_path, observed_path);
-    const bool sha_valid = ggml_backend_xdna_identity_valid_sha256(expected_sha);
-    const bool sha_match = hashed && ggml_backend_xdna_identity_same_sha256(expected_sha, observed_sha);
-    const bool ok = module != nullptr && !expected_path_raw.empty() && path_match && sha_valid && sha_match;
-    const char * reason = "verified";
-    if (expected_path_raw.empty()) reason = "expected_path_missing";
-    else if (expected_path.empty()) reason = "expected_path_unresolvable";
-    else if (!sha_valid) reason = expected_sha == nullptr ? "expected_sha256_missing" : "expected_sha256_invalid";
-    else if (module == nullptr) reason = "module_not_loaded";
-    else if (observed_path.empty()) reason = "module_path_query_failed";
-    else if (!hashed) reason = "module_sha256_query_failed";
-    else if (!path_match) reason = "module_path_mismatch";
-    else if (!sha_match) reason = "module_sha256_mismatch";
-
-    const std::string expected_path_utf8 = expected_path.empty()
-        ? (expected_path_raw.empty() ? "UNSET" : "UNRESOLVABLE")
-        : ggml_backend_xdna_diag_utf8(expected_path);
-    const std::string observed_path_utf8 = observed_path.empty()
-        ? "UNAVAILABLE" : ggml_backend_xdna_diag_utf8(observed_path);
-    const std::string expected_sha_text = expected_sha == nullptr ? "UNSET" :
-        (sha_valid ? expected_sha : "INVALID");
-    std::fprintf(stderr,
-        "%s pid=%lu stage=AFTER_DEVICE_INIT module=%s loaded=%s expected_path=\"%s\" observed_path=\"%s\" expected_sha256=%s observed_sha256=%s path_compare=%s sha_compare=%s compare=%s reason=%s\n",
-        marker, static_cast<unsigned long>(pid), name.c_str(), module == nullptr ? "NO" : "YES",
-        expected_path_utf8.c_str(), observed_path_utf8.c_str(), expected_sha_text.c_str(),
-        observed_sha, path_match ? "PASS" : "FAIL", sha_match ? "PASS" : "FAIL",
-        ok ? "PASS" : "FAIL", reason);
-    return ok;
+    if (!ctx->atomic_ffn_preflight_valid) return false;
+    config->xclbin = ctx->atomic_ffn_xclbin_path;
+    config->q4_instructions = ctx->atomic_ffn_q4_instructions_path;
+    config->q6_instructions = ctx->atomic_ffn_q6_instructions_path;
+    const char * mix = std::getenv("GGML_XDNA_FFN_MIX_INSTS");
+    if (mix && *mix) config->mix_instructions = mix;
+    return true;
 }
 
-static bool ggml_backend_xdna_identity_verify_control_identity() {
-    const DWORD pid = GetCurrentProcessId();
-    std::fprintf(stderr, "XDNA_IDENTITY_IDENTITY_GATE_START pid=%lu stage=AFTER_DEVICE_INIT\n",
-        static_cast<unsigned long>(pid));
 
-    const std::wstring system_root = ggml_backend_xdna_identity_env_wide(L"SystemRoot");
-    const std::wstring path_list = ggml_backend_xdna_identity_env_wide(L"PATH");
-    const std::wstring backend_path = ggml_backend_xdna_identity_env_wide(L"GGML_BACKEND_PATH");
-    const std::wstring coreutil_path = ggml_backend_xdna_identity_env_wide(
-        L"GGML_XDNA_DIAG_EXPECT_XRT_COREUTIL_PATH");
-    const std::wstring core_path = ggml_backend_xdna_identity_env_wide(
-        L"GGML_XDNA_DIAG_EXPECT_XRT_CORE_PATH");
-    const char * coreutil_sha = std::getenv("GGML_XDNA_DIAG_EXPECT_XRT_COREUTIL_SHA256");
-    const char * core_sha = std::getenv("GGML_XDNA_DIAG_EXPECT_XRT_CORE_SHA256");
-    const char * plugin_sha = std::getenv("GGML_XDNA_DIAG_EXPECT_PLUGIN_SHA256");
 
-    std::wstring observed_plugin_path;
-    const bool coreutil_ok = ggml_backend_xdna_identity_verify_module(
-        "XDNA_IDENTITY_XRT_MODULE_IDENTITY", L"xrt_coreutil.dll", coreutil_path,
-        coreutil_sha, nullptr);
-    const bool core_ok = ggml_backend_xdna_identity_verify_module(
-        "XDNA_IDENTITY_XRT_MODULE_IDENTITY", L"xrt_core.dll", core_path,
-        core_sha, nullptr);
-    const bool plugin_ok = ggml_backend_xdna_identity_verify_module(
-        "XDNA_IDENTITY_PLUGIN_IDENTITY", L"ggml-xdna.dll", backend_path,
-        plugin_sha, &observed_plugin_path);
-
-    std::wstring system32 = system_root;
-    if (!system32.empty() && system32.back() != L'\\' && system32.back() != L'/') {
-        system32 += L'\\';
+ggml_backend_xdna_backend_context::~ggml_backend_xdna_backend_context() {
+    if (atomic_ffn_q4_cache) {
+        const auto c = atomic_ffn_q4_cache->snapshot();
+        if (c.enabled) std::fprintf(stderr,
+            "TASK403_Q4_CACHE hits=%llu misses=%llu invalidations=%llu evictions=%llu fallbacks=%llu native_bytes_packed=%llu static_bytes_reused=%llu bytes=%zu peak_bytes=%zu limit_bytes=%zu h2d_requested_unchanged=%llu h2d_avoided=0\n",
+            static_cast<unsigned long long>(c.hits), static_cast<unsigned long long>(c.misses),
+            static_cast<unsigned long long>(c.invalidations), static_cast<unsigned long long>(c.evictions),
+            static_cast<unsigned long long>(c.fallbacks), static_cast<unsigned long long>(c.native_bytes_packed),
+            static_cast<unsigned long long>(c.static_bytes_reused), c.bytes, c.peak_bytes, c.limit_bytes,
+            static_cast<unsigned long long>(c.h2d_requested));
     }
-    system32 += L"System32";
-    std::vector<wchar_t> windows_directory_buffer(32768);
-    const UINT windows_directory_length = GetWindowsDirectoryW(
-        windows_directory_buffer.data(), static_cast<UINT>(windows_directory_buffer.size()));
-    const std::wstring windows_directory = windows_directory_length > 0 &&
-        windows_directory_length < windows_directory_buffer.size()
-        ? std::wstring(windows_directory_buffer.data(), windows_directory_length)
-        : std::wstring();
-    const bool system_root_valid = ggml_backend_xdna_identity_same_path(
-        ggml_backend_xdna_identity_path_text(system_root),
-        ggml_backend_xdna_identity_path_text(windows_directory));
-    const size_t plugin_slash = observed_plugin_path.find_last_of(L"\\/");
-    const std::wstring plugin_directory = plugin_slash == std::wstring::npos
-        ? std::wstring() : observed_plugin_path.substr(0, plugin_slash);
-    const bool system32_exists = ggml_backend_xdna_identity_directory_exists(system32);
-    const bool systemroot_in_path = ggml_backend_xdna_identity_path_contains(path_list, system_root);
-    const bool system32_in_path = ggml_backend_xdna_identity_path_contains(path_list, system32);
-    const bool plugin_directory_in_path =
-        ggml_backend_xdna_identity_path_contains(path_list, plugin_directory);
-    const bool environment_ok = system_root_valid && system32_exists &&
-        systemroot_in_path && system32_in_path && plugin_directory_in_path;
-    const bool stop_gate_unset =
-        std::getenv("GGML_XDNA_DIAG_STOP_AFTER_XRT_MODULE_PREFLIGHT") == nullptr;
-    const bool ok = stop_gate_unset && environment_ok && coreutil_ok && core_ok && plugin_ok;
-
-    std::string reason;
-    if (!stop_gate_unset) reason += "stop_gate_must_be_unset;";
-    if (!system_root_valid) reason += "systemroot_invalid;";
-    if (!system32_exists) reason += "system32_missing;";
-    if (!systemroot_in_path) reason += "systemroot_not_in_path;";
-    if (!system32_in_path) reason += "system32_not_in_path;";
-    if (!plugin_directory_in_path) reason += "plugin_directory_not_in_path;";
-    if (!coreutil_ok) reason += "xrt_coreutil_identity_failed;";
-    if (!core_ok) reason += "xrt_core_identity_failed;";
-    if (!plugin_ok) reason += "plugin_identity_failed;";
-    if (ok) reason = "all_identities_verified";
-    else if (!reason.empty()) reason.pop_back();
-    std::fprintf(stderr,
-        "XDNA_IDENTITY_CONTROL_SUBMISSION_ALLOWED=%s pid=%lu stage=AFTER_DEVICE_INIT reason=%s\n",
-        ok ? "YES" : "NO", static_cast<unsigned long>(pid), reason.c_str());
-    std::fflush(stderr);
-    return ok;
 }
 
-static void ggml_backend_xdna_identity_log_device_init_failure() {
-    const DWORD pid = GetCurrentProcessId();
-    std::fprintf(stderr,
-        "XDNA_IDENTITY_IDENTITY_GATE_START pid=%lu stage=DEVICE_INIT_FAILED\n"
-        "XDNA_IDENTITY_CONTROL_SUBMISSION_ALLOWED=NO pid=%lu stage=DEVICE_INIT_FAILED reason=xrt_device_open_failed\n",
-        static_cast<unsigned long>(pid), static_cast<unsigned long>(pid));
-    std::fflush(stderr);
-}
-#endif
+
+
 
 static ggml_backend_xdna_context ggml_backend_xdna_create_context() {
     ggml_backend_xdna_context ctx;
 
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS) && defined(_WIN32)
-    const char * preflight_value = std::getenv("GGML_XDNA_DIAG_STOP_AFTER_XRT_MODULE_PREFLIGHT");
-    const bool preflight_requested = preflight_value != nullptr;
-    const char * q4_control_value = std::getenv("GGML_XDNA_DIAG_Q4_ORD7_AT_ORD8");
-    const bool identity_control_requested = q4_control_value != nullptr && std::strcmp(q4_control_value, "1") == 0;
-    if (identity_control_requested && preflight_requested) {
-        ctx.identity_gate_failed = true;
-        const unsigned long pid = static_cast<unsigned long>(GetCurrentProcessId());
-        std::fprintf(stderr, "XDNA_IDENTITY_IDENTITY_GATE_START pid=%lu stage=STOP_GATE_CONFLICT\n", pid);
-        std::fprintf(stderr, "XDNA_IDENTITY_CONTROL_SUBMISSION_ALLOWED=NO pid=%lu stage=STOP_GATE_CONFLICT reason=stop_gate_must_be_unset\n", pid);
-        std::fflush(stderr);
-    }
-    if (preflight_requested) {
-        ctx.stop_after_xrt_module_preflight = true;
-        std::fprintf(stderr, "XDNA_PREFLIGHT_PREFLIGHT_START pid=%lu gate=%s submission_allowed=NO\n",
-            static_cast<unsigned long>(GetCurrentProcessId()), preflight_value);
-        if (std::strcmp(preflight_value, "1") != 0) {
-            std::fprintf(stderr, "XDNA_PREFLIGHT_PREFLIGHT_RESULT status=ABORT reason=invalid_gate_value\n");
-            return ctx;
-        }
-        ggml_backend_xdna_diag_report_module("BEFORE_DEVICE_INIT", L"ggml-xdna.dll");
-        ggml_backend_xdna_diag_report_module("BEFORE_DEVICE_INIT", L"xrt_coreutil.dll");
-        ggml_backend_xdna_diag_report_module("BEFORE_DEVICE_INIT", L"xrt_core.dll");
-    }
-#endif
-    try {
-        ctx.xrt_device = std::make_unique<xrt::device>(0);
-    } catch (const std::exception & e) {
-        std::fprintf(
-            stderr,
-            "ggml_xdna: failed to open XRT device 0: %s\n",
-            e.what());
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS) && defined(_WIN32)
-        if (preflight_requested) {
-            ggml_backend_xdna_diag_report_module("DEVICE_INIT_FAILED", L"ggml-xdna.dll");
-            ggml_backend_xdna_diag_report_module("DEVICE_INIT_FAILED", L"xrt_coreutil.dll");
-            ggml_backend_xdna_diag_report_module("DEVICE_INIT_FAILED", L"xrt_core.dll");
-            std::fprintf(stderr, "XDNA_PREFLIGHT_PREFLIGHT_RESULT status=ABORT reason=xrt_device_open_failed\n");
-        }
-#endif
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS) && defined(_WIN32)
-        if (identity_control_requested && !preflight_requested) {
-            ctx.identity_gate_failed = true;
-            ggml_backend_xdna_identity_log_device_init_failure();
-        }
-#endif
-        return ctx;
-    } catch (...) {
-        std::fprintf(
-            stderr,
-            "ggml_xdna: failed to open XRT device 0: unknown error\n");
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS) && defined(_WIN32)
-        if (preflight_requested) {
-            ggml_backend_xdna_diag_report_module("DEVICE_INIT_FAILED", L"ggml-xdna.dll");
-            ggml_backend_xdna_diag_report_module("DEVICE_INIT_FAILED", L"xrt_coreutil.dll");
-            ggml_backend_xdna_diag_report_module("DEVICE_INIT_FAILED", L"xrt_core.dll");
-            std::fprintf(stderr, "XDNA_PREFLIGHT_PREFLIGHT_RESULT status=ABORT reason=xrt_device_open_failed\n");
-        }
-#endif
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS) && defined(_WIN32)
-        if (identity_control_requested && !preflight_requested) {
-            ctx.identity_gate_failed = true;
-            ggml_backend_xdna_identity_log_device_init_failure();
-        }
-#endif
-        return ctx;
-    }
-
-    try {
-        const std::string xrt_name =
-            ctx.xrt_device->get_info<xrt::info::device::name>();
-
-        if (!xrt_name.empty()) {
-            ctx.description = "AMD XDNA NPU (" + xrt_name + ")";
-        }
-    } catch (const std::exception & e) {
-        std::fprintf(
-            stderr,
-            "ggml_xdna: XRT device 0 opened, but name query failed: %s\n",
-            e.what());
-    } catch (...) {
-        std::fprintf(
-            stderr,
-            "ggml_xdna: XRT device 0 opened, but name query failed\n");
-    }
-
-    try {
-        ctx.device_id =
-            ctx.xrt_device->get_info<xrt::info::device::bdf>();
-    } catch (...) {
-        // BDF is optional for this milestone.
-    }
 
 
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS) && defined(_WIN32)
-    if (identity_control_requested && !preflight_requested) {
-        try {
-            ctx.identity_gate_failed =
-                !ggml_backend_xdna_identity_verify_control_identity();
-        } catch (const std::exception & e) {
-            ctx.identity_gate_failed = true;
-            const unsigned long pid = static_cast<unsigned long>(GetCurrentProcessId());
-            std::fprintf(stderr, "XDNA_IDENTITY_CONTROL_SUBMISSION_ALLOWED=NO pid=%lu stage=AFTER_DEVICE_INIT reason=identity_verifier_exception detail=%s\n", pid, e.what());
-            std::fflush(stderr);
-        } catch (...) {
-            ctx.identity_gate_failed = true;
-            const unsigned long pid = static_cast<unsigned long>(GetCurrentProcessId());
-            std::fprintf(stderr, "XDNA_IDENTITY_CONTROL_SUBMISSION_ALLOWED=NO pid=%lu stage=AFTER_DEVICE_INIT reason=identity_verifier_unknown_exception\n", pid);
-            std::fflush(stderr);
-        }
-    }
-#endif
-
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS) && defined(_WIN32)
-    if (preflight_requested) {
-        const bool plugin = ggml_backend_xdna_diag_report_module("AFTER_DEVICE_INIT", L"ggml-xdna.dll");
-        const bool coreutil = ggml_backend_xdna_diag_report_module("AFTER_DEVICE_INIT", L"xrt_coreutil.dll");
-        const bool core = ggml_backend_xdna_diag_report_module("AFTER_DEVICE_INIT", L"xrt_core.dll");
-        std::fprintf(stderr, "XDNA_PREFLIGHT_PREFLIGHT_RESULT status=%s xrt_device_open=YES xrt_coreutil_identity=%s xrt_core_identity=%s\n",
-            plugin && coreutil && core ? "READY" : "IDENTITY_INCOMPLETE",
-            coreutil ? "VERIFIED" : "UNVERIFIED", core ? "VERIFIED" : "UNVERIFIED");
-    }
-#endif
     return ctx;
 }
 
@@ -887,14 +501,27 @@ static void ggml_backend_xdna_device_get_memory(
         size_t * total) {
     (void) dev;
 
-    // XDNA does not expose conventional dedicated VRAM through this
-    // registration-only interface.
-    *free  = 0;
-    *total = 0;
+    // The NPU has no dedicated VRAM: every buffer this backend moves is a host-only
+    // BO, i.e. system RAM. Reporting 0 here made llama.cpp believe the device could
+    // hold nothing, so nothing was ever placed on it and supports_op was never even
+    // consulted for a MUL_MAT. Report a host-resident budget instead, which is what the
+    // transport actually uses.
+    constexpr size_t k_host_budget = size_t(4) << 30;
+    if (free)  *free  = k_host_budget;
+    if (total) *total = k_host_budget;
 }
 
 static enum ggml_backend_dev_type ggml_backend_xdna_device_get_type(ggml_backend_dev_t dev) {
     (void) dev;
+    // ACCEL, as shipped. GPU is what makes llama.cpp exercise the BO buffer type, but the
+    // allocation fails: xrt::bo(device, size, flags) without a memory group is rejected with
+    // "unsupported buffer type: invalid argument". The BO needs the hw_context (or a group
+    // id from a kernel), which exists only after init_kernel -- and llama.cpp allocates
+    // buffers before that. Ordering, not a flag.
+    // GPU is what makes llama.cpp honour -ngl and place the model weights in the
+    // buffer type below. Without the BO buffer type this is the configuration that
+    // historically cost throughput without a single dispatch, so it stays opt-in.
+    if (std::getenv("GGML_XDNA_BO_BUFT") != nullptr) return GGML_BACKEND_DEVICE_TYPE_GPU;
     return GGML_BACKEND_DEVICE_TYPE_ACCEL;
 }
 
@@ -905,9 +532,13 @@ static void ggml_backend_xdna_device_get_props(
 
     props->name         = ggml_backend_xdna_device_get_name(dev);
     props->description  = ggml_backend_xdna_device_get_description(dev);
-    props->memory_free  = 0;
-    props->memory_total = 0;
-    props->type         = GGML_BACKEND_DEVICE_TYPE_ACCEL;
+    // Host-resident budget, see device_get_memory. Only truthful when the BO buffer type can
+    // actually hold the weights; otherwise 4 GiB, which is what this backend has always declared.
+    const bool bo_buft = std::getenv("GGML_XDNA_BO_BUFT") != nullptr;
+    props->memory_free  = bo_buft ? size_t(32) << 30 : size_t(4) << 30;
+    props->memory_total = props->memory_free;
+    props->type         = bo_buft ? GGML_BACKEND_DEVICE_TYPE_GPU
+                                  : GGML_BACKEND_DEVICE_TYPE_ACCEL;
     props->device_id    =
         ctx != nullptr && !ctx->device_id.empty()
             ? ctx->device_id.c_str()
@@ -924,163 +555,12 @@ void ggml_backend_xdna_format_sha256(
         char output[
             GGML_XDNA_SHA256_DIGEST_SIZE * 2 + 1]);
 
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-static void ggml_backend_xdna_w2in_block_probe(
-        ggml_backend_xdna_backend_context * ctx);
-#endif
-
-static bool ggml_backend_xdna_parse_init_params(
-        const char * params,
-        ggml_backend_xdna_kernel_profile * profile,
-        std::string * xclbin_path) {
-    if (profile == nullptr || xclbin_path == nullptr) {
-        return false;
-    }
-
-    *profile =
-        ggml_backend_xdna_kernel_profile::none;
-
-    xclbin_path->clear();
-
-    if (params == nullptr || params[0] == '\0') {
-        return true;
-    }
-
-    const std::string value(params);
-
-    static constexpr char i16_prefix[] =
-        "profile=i16_256;";
-
-    static constexpr char q4_prefix[] =
-        "profile=q4k_q8k_k2560;";
-
-    if (value.rfind(i16_prefix, 0) == 0) {
-        *profile =
-            ggml_backend_xdna_kernel_profile::i16_256;
-
-        *xclbin_path =
-            value.substr(sizeof(i16_prefix) - 1);
-
-        if (xclbin_path->empty()) {
-            std::fprintf(
-                stderr,
-                "ggml_xdna: i16_256 profile requires an XCLBIN path\n");
-            return false;
-        }
-
-        return true;
-    }
-
-    if (value.rfind(q4_prefix, 0) == 0) {
-        *profile =
-            ggml_backend_xdna_kernel_profile::q4k_q8k_k2560;
-
-        *xclbin_path =
-            value.substr(sizeof(q4_prefix) - 1);
-
-        if (xclbin_path->empty()) {
-            std::fprintf(
-                stderr,
-                "ggml_xdna: q4k_q8k_k2560 profile requires an XCLBIN path\n");
-            return false;
-        }
-
-        return true;
-    }
-
-    // Dedicated W2IN block profile (W2IN block profile).
-    // Bound to the proven npu1/AIE2 package by the fingerprint tables above;
-    // the XCLBIN path is always explicit so the profile can never silently
-    // fall back to another package.
-    static constexpr char w2in_prefix[] =
-        "profile=q4k_q8k_w2in_256;";
-
-    if (value.rfind(w2in_prefix, 0) == 0) {
-        *profile =
-            ggml_backend_xdna_kernel_profile::q4k_q8k_w2in_256;
-
-        *xclbin_path =
-            value.substr(sizeof(w2in_prefix) - 1);
-
-        if (xclbin_path->empty()) {
-            std::fprintf(
-                stderr,
-                "ggml_xdna: q4k_q8k_w2in_256 profile requires an XCLBIN path\n");
-            return false;
-        }
-
-        return true;
-    }
-
-    if (value.rfind("profile=", 0) == 0) {
-        std::fprintf(
-            stderr,
-            "ggml_xdna: unknown kernel profile in backend params: %s\n",
-            params);
-        return false;
-    }
-
-    // Backward-compatible direct/probe mode.
-    //
-    // A plain path loads the artifact but deliberately carries no
-    // advertised kernel profile.
-    *xclbin_path = value;
-    return true;
-}
 
 
 
 
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-static std::string ggml_backend_xdna_xrt_error_code(const char * message) {
-    const std::string text = message != nullptr ? message : "";
-    const size_t start = text.find("(0x");
-    const size_t end = start == std::string::npos ? std::string::npos : text.find(')', start);
-    return start == std::string::npos || end == std::string::npos
-        ? "UNAVAILABLE" : text.substr(start + 1, end - start - 1);
-}
 
-static void ggml_backend_xdna_xrt_context_trace(
-        const ggml_backend_xdna_backend_context * ctx,
-        const char * shape,
-        const char * stage,
-        const char * operation,
-        const char * result,
-        const ggml_backend_xdna_q4_shared_resources * resources,
-        const void * kernel,
-        const char * error_code,
-        const char * message) {
-    if (!ggml_backend_xdna_env_flag_enabled("GGML_XDNA_XRT_CONTEXT_TRACE")) {
-        return;
-    }
-    const auto * device_context = ctx != nullptr ? ctx->device_context : nullptr;
-    std::fprintf(stderr,
-        "XDNA_XRT_CONTEXT backend_id=%llu shape=%s stage=%s operation=%s result=%s artifact_profile=%s device_index=0 device=%p context_count=%zu registrations=%zu xclbin=%p path=%s sha256=%s xclbin_uuid=%s registered_uuid=%s hw_context=%p kernel=%p error_code=%s message=%s\n",
-        static_cast<unsigned long long>(ctx != nullptr ? ctx->backend_instance_id : 0),
-        shape != nullptr ? shape : "UNKNOWN",
-        stage != nullptr ? stage : "UNKNOWN",
-        operation != nullptr ? operation : "UNKNOWN",
-        result != nullptr ? result : "UNKNOWN",
-        ctx != nullptr && ggml_xdna::q4_artifacts(ctx->q4_artifact_profile) != nullptr
-            ? ggml_xdna::q4_artifacts(ctx->q4_artifact_profile)->name : "-",
-        device_context != nullptr ? static_cast<void *>(device_context->xrt_device.get()) : nullptr,
-        resources != nullptr && resources->hw_context != nullptr ? size_t{1} : size_t{0},
-        resources != nullptr ? resources->xclbin_registration_count : 0U,
-        resources != nullptr ? static_cast<const void *>(resources->xclbin.get()) : nullptr,
-        resources != nullptr && !resources->xclbin_path.empty() ? resources->xclbin_path.c_str() : "-",
-        resources != nullptr && !resources->xclbin_sha256.empty() ? resources->xclbin_sha256.c_str() : "-",
-        resources != nullptr && !resources->xclbin_uuid.empty() ? resources->xclbin_uuid.c_str() : "-",
-        resources != nullptr && !resources->registered_uuid.empty() ? resources->registered_uuid.c_str() : "-",
-        resources != nullptr ? static_cast<const void *>(resources->hw_context.get()) : nullptr,
-        kernel,
-        error_code != nullptr ? error_code : "NONE",
-        message != nullptr ? message : "-");
-    std::fflush(stderr);
-}
-#define GGML_XDNA_XRT_TRACE(...) ggml_backend_xdna_xrt_context_trace(__VA_ARGS__)
-#else
 #define GGML_XDNA_XRT_TRACE(...) ((void) 0)
-#endif
 
 static bool ggml_backend_xdna_acquire_q4_shared_kernel(
         ggml_backend_xdna_backend_context * ctx,
@@ -1187,15 +667,6 @@ static bool ggml_backend_xdna_acquire_q4_shared_kernel(
                 ctx->device_context->xrt_device->register_xclbin(*resources->xclbin);
             resources->registered_uuid = registered_uuid.to_string();
             ++resources->xclbin_registration_count;
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-            if (std::getenv("GGML_XDNA_INSTANCE_TRACE") != nullptr) {
-                std::fprintf(stderr, "XDNA_BACKEND_INSTANCE REGISTER backend_id=%llu ordinal=%llu primary_xclbin=%p path=%s uuid=%s\n",
-                    static_cast<unsigned long long>(ctx->backend_instance_id),
-                    static_cast<unsigned long long>(ggml_backend_xdna_next_registration_id++),
-                    static_cast<void *>(resources->xclbin.get()), resources->xclbin_path.c_str(),
-                    resources->registered_uuid.c_str());
-            }
-#endif
             if (resources->registered_uuid != resources->xclbin_uuid) {
                 stage = "XCLBIN_REGISTER_VERIFY";
                 operation = "COMPARE_REGISTERED_UUID";
@@ -1237,16 +708,181 @@ static bool ggml_backend_xdna_acquire_q4_shared_kernel(
             "NONE", "backend-owned kernel created");
         return true;
     } catch (const std::exception & e) {
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-        const std::string error_code = ggml_backend_xdna_xrt_error_code(e.what());
-        return fail(error_code.c_str(), e.what());
-#else
         return fail("UNAVAILABLE", e.what());
-#endif
     } catch (...) {
         return fail("UNKNOWN", "unknown exception while acquiring Q4 shared XRT resources");
     }
 }
+// Load one Q8_0 x Q8_G64 role: validate both fingerprints, register the image, build
+// the execution context and read the four BO group ids. The BOs themselves are created
+// per dispatch, because their sizes depend on the tensor's row count.
+static bool ggml_backend_xdna_load_q8_role(
+        ggml_backend_xdna_backend_context * ctx,
+        ggml_backend_xdna_backend_context::q8_role & role,
+        const char * role_name,
+        const char * xclbin_path,
+        const char * instructions_path,
+        const char * expected_xclbin_sha,
+        const char * expected_instructions_sha) {
+    if (ctx == nullptr || ctx->device_context == nullptr ||
+        ctx->device_context->xrt_device == nullptr ||
+        xclbin_path == nullptr || *xclbin_path == '\0' ||
+        instructions_path == nullptr || *instructions_path == '\0') {
+        return false;
+    }
+
+    auto hex_of = [](const uint8_t * digest, char * out) {
+        static const char * d = "0123456789abcdef";
+        for (int i = 0; i < GGML_XDNA_SHA256_DIGEST_SIZE; ++i) {
+            out[2 * i]     = d[(digest[i] >> 4) & 0x0f];
+            out[2 * i + 1] = d[digest[i] & 0x0f];
+        }
+        out[2 * GGML_XDNA_SHA256_DIGEST_SIZE] = '\0';
+    };
+
+    try {
+        std::ifstream file(instructions_path, std::ios::binary | std::ios::ate);
+        if (!file) return false;
+        const auto size = static_cast<size_t>(file.tellg());
+        if (size == 0 || size % sizeof(uint32_t) != 0) return false;
+        std::vector<char> raw(size);
+        file.seekg(0);
+        if (!file.read(raw.data(), static_cast<std::streamsize>(size))) return false;
+
+        uint8_t digest[GGML_XDNA_SHA256_DIGEST_SIZE];
+        char hex[2 * GGML_XDNA_SHA256_DIGEST_SIZE + 1];
+        ggml_xdna_sha256_hash(digest, reinterpret_cast<const unsigned char *>(raw.data()), size);
+        hex_of(digest, hex);
+        if (std::strcmp(hex, expected_instructions_sha) != 0) {
+            std::fprintf(stderr, "ggml_xdna: q8 role %s instruction fingerprint mismatch: %s\n",
+                         role_name, hex);
+            return false;
+        }
+        role.instructions.resize(size / sizeof(uint32_t));
+        std::memcpy(role.instructions.data(), raw.data(), size);
+
+        std::ifstream bin(xclbin_path, std::ios::binary | std::ios::ate);
+        if (!bin) return false;
+        const auto bsize = static_cast<size_t>(bin.tellg());
+        std::vector<char> braw(bsize);
+        bin.seekg(0);
+        if (!bin.read(braw.data(), static_cast<std::streamsize>(bsize))) return false;
+        ggml_xdna_sha256_hash(digest, reinterpret_cast<const unsigned char *>(braw.data()), bsize);
+        hex_of(digest, hex);
+        if (std::strcmp(hex, expected_xclbin_sha) != 0) {
+            std::fprintf(stderr, "ggml_xdna: q8 role %s xclbin fingerprint mismatch: %s\n",
+                         role_name, hex);
+            return false;
+        }
+
+        role.xclbin = std::make_shared<xrt::xclbin>(std::string(xclbin_path));
+        ctx->device_context->xrt_device->register_xclbin(*role.xclbin);
+        role.hw_context = std::make_shared<xrt::hw_context>(
+            *ctx->device_context->xrt_device, role.xclbin->get_uuid());
+        role.kernel = std::make_unique<xrt::kernel>(*role.hw_context, "MLIR_AIE");
+        role.group_instr      = role.kernel->group_id(1);
+        role.group_weights    = role.kernel->group_id(3);
+        role.group_activation = role.kernel->group_id(4);
+        role.group_out        = role.kernel->group_id(5);
+        role.xclbin_path = xclbin_path;
+        role.instructions_path = instructions_path;
+        role.available = true;
+        std::fprintf(stderr,
+            "ggml_xdna: q8 role %s ready: xclbin=%s inst=%s words=%zu groups=%u,%u,%u,%u\n",
+            role_name, expected_xclbin_sha, expected_instructions_sha,
+            role.instructions.size(), role.group_instr, role.group_weights,
+            role.group_activation, role.group_out);
+        return true;
+    } catch (const std::exception & e) {
+        std::fprintf(stderr, "ggml_xdna: q8 role %s failed: %s\n", role_name, e.what());
+        return false;
+    }
+}
+
+// Execute one loaded role: allocate the four BOs for this dispatch, upload the already
+// packed transport and the activation, launch, and read the output back. The weights are
+// passed packed because the packing depends on the weight format, which is the caller's
+// business; this function only moves bytes and launches.
+static bool ggml_backend_xdna_run_q8_role(
+        ggml_backend_xdna_backend_context * ctx,
+        ggml_backend_xdna_backend_context::q8_role & role,
+        const void * weights, size_t weight_bytes,
+        const void * activation, size_t activation_bytes,
+        float * out, size_t out_floats) {
+    if (ctx == nullptr || !role.available || role.kernel == nullptr ||
+        weights == nullptr || activation == nullptr || out == nullptr ||
+        out_floats == 0 || role.instructions.empty()) {
+        return false;
+    }
+    const size_t instr_bytes = role.instructions.size() * sizeof(uint32_t);
+    const size_t out_bytes = out_floats * sizeof(float);
+    try {
+        xrt::bo bo_instr(*role.hw_context, instr_bytes, xrt::bo::flags::cacheable, role.group_instr);
+        std::memcpy(bo_instr.map<void *>(), role.instructions.data(), instr_bytes);
+        bo_instr.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+
+        xrt::bo bo_w(*role.hw_context, weight_bytes, xrt::bo::flags::host_only, role.group_weights);
+        std::memcpy(bo_w.map<void *>(), weights, weight_bytes);
+        bo_w.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+
+        xrt::bo bo_a(*role.hw_context, activation_bytes, xrt::bo::flags::host_only, role.group_activation);
+        std::memcpy(bo_a.map<void *>(), activation, activation_bytes);
+        bo_a.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+
+        xrt::bo bo_o(*role.hw_context, out_bytes, xrt::bo::flags::host_only, role.group_out);
+
+        // opcode 3, instruction words, then the three data BOs in group order:
+        // the call the standalone runner used to validate every one of these designs.
+        auto run = (*role.kernel)(3, bo_instr, static_cast<uint32_t>(role.instructions.size()),
+                                  bo_w, bo_a, bo_o);
+        run.wait();
+
+        bo_o.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
+        std::memcpy(out, bo_o.map<const void *>(), out_bytes);
+        return true;
+    } catch (const std::exception & e) {
+        std::fprintf(stderr, "ggml_xdna: q8 role dispatch failed: %s\n", e.what());
+        return false;
+    }
+}
+
+// Resolve the CPU backend at runtime. In the modular build the registry lives in ggml.dll, not
+// in ggml-base.dll, so linking it closes an inter-target cycle (xdna -> ggml -> backends -> xdna)
+// and referencing the symbol directly leaves __imp_ggml_backend_reg_by_name unresolved.
+static ggml_backend_t ggml_backend_xdna_make_cpu_delegate(int n_threads) {
+#ifdef _WIN32
+    HMODULE h = GetModuleHandleA("ggml.dll");
+    if (h == nullptr) return nullptr;
+    using reg_by_name_fn = ggml_backend_reg_t (*)(const char *);
+    using reg_dev_get_fn = ggml_backend_dev_t (*)(ggml_backend_reg_t, size_t);
+    using dev_init_fn    = ggml_backend_t (*)(ggml_backend_dev_t, const char *);
+    using reg_proc_fn    = void * (*)(ggml_backend_reg_t, const char *);
+    auto p_reg_by_name = reinterpret_cast<reg_by_name_fn>(GetProcAddress(h, "ggml_backend_reg_by_name"));
+    if (p_reg_by_name == nullptr) {
+        std::fprintf(stderr, "ggml_xdna: no ggml_backend_reg_by_name in ggml.dll\n");
+        return nullptr;
+    }
+    ggml_backend_reg_t cpu_reg = p_reg_by_name("CPU");
+    if (cpu_reg == nullptr) { std::fprintf(stderr, "ggml_xdna: no CPU registry\n"); return nullptr; }
+    // ggml.dll exports reg_by_name but not ggml_backend_reg_dev_get / ggml_backend_dev_init,
+    // which live in the non-exported ggml-base. The function pointers are inside the structs,
+    // so they are reached through the vtables without naming any symbol.
+    ggml_backend_dev_t cpu_dev = cpu_reg->iface.get_device(cpu_reg, 0);
+    if (cpu_dev == nullptr) { std::fprintf(stderr, "ggml_xdna: CPU registry has no device 0\n"); return nullptr; }
+    ggml_backend_t cpu = cpu_dev->iface.init_backend(cpu_dev, nullptr);
+    if (cpu != nullptr) {
+        using set_threads_fn = void (*)(ggml_backend_t, int);
+        auto p_set_threads = reinterpret_cast<set_threads_fn>(
+            cpu_reg->iface.get_proc_address(cpu_reg, "ggml_backend_cpu_set_n_threads"));
+        if (p_set_threads != nullptr) p_set_threads(cpu, n_threads);
+    }
+    return cpu;
+#else
+    (void) n_threads;
+    return nullptr;
+#endif
+}
+
 static bool ggml_backend_xdna_init_kernel(
         ggml_backend_xdna_backend_context * ctx,
         const char * params) {
@@ -1282,14 +918,6 @@ static bool ggml_backend_xdna_init_kernel(
             }
             resolved_kernel_name = it->get_name();
             ctx->device_context->xrt_device->register_xclbin(*ctx->xclbin);
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-            if (std::getenv("GGML_XDNA_INSTANCE_TRACE") != nullptr) {
-                std::fprintf(stderr, "XDNA_BACKEND_INSTANCE REGISTER backend_id=%llu ordinal=%llu primary_xclbin=%p path=%s\n",
-                    static_cast<unsigned long long>(ctx->backend_instance_id),
-                    static_cast<unsigned long long>(ggml_backend_xdna_next_registration_id++),
-                    static_cast<void *>(ctx->xclbin.get()), ctx->xclbin_path.c_str());
-            }
-#endif
             ctx->hw_context = std::make_shared<xrt::hw_context>(
                 *ctx->device_context->xrt_device, ctx->xclbin->get_uuid());
             ctx->kernel = std::make_unique<xrt::kernel>(
@@ -1301,12 +929,151 @@ static bool ggml_backend_xdna_init_kernel(
             "ggml_xdna: XRT kernel ready: %s\n",
             ctx->kernel_name.c_str());
 
+        if (ctx->device_context != nullptr && ctx->hw_context != nullptr && ctx->kernel != nullptr) {
+            ctx->device_context->shared_ctx   = ctx->hw_context;
+            ctx->device_context->shared_group = ctx->kernel->group_id(3);
+            if (!ctx->device_context->cpu_internal) {
+                unsigned hw = std::thread::hardware_concurrency();
+                ggml_backend_t raw = ggml_backend_xdna_make_cpu_delegate(
+                    static_cast<int>(hw > 2 ? hw / 2 : 1));
+                ctx->device_context->cpu_internal = std::shared_ptr<ggml_backend>(
+                    raw, [](ggml_backend_t b) { if (b != nullptr) b->iface.free(b); });
+                std::fprintf(stderr, "ggml_xdna: cpu delegate %s (group %u)\n",
+                             ctx->device_context->cpu_internal ? "ready" : "unavailable",
+                             ctx->device_context->shared_group);
+            }
+        }
+
+        // Our kernel, loaded beside the canonical one. Four independent environment
+        // variables, two roles, two images: see docs/xdna/q8_0-backend-integration.md.
+        {
+            const char * gu_xclbin = std::getenv("GGML_XDNA_Q8_GATEUP_XCLBIN");
+            const char * gu_insts  = std::getenv("GGML_XDNA_Q8_GATEUP_INSTS");
+            const char * dn_xclbin = std::getenv("GGML_XDNA_Q8_DOWN_XCLBIN");
+            const char * dn_insts  = std::getenv("GGML_XDNA_Q8_DOWN_INSTS");
+            // Pinned artefact fingerprints. A mismatch refuses the role instead of
+            // registering an image that was never validated.
+            const char * gu_xclbin_sha = "65d9b9f00e7cfb1bfb12df6ff5929eedfa4efbb9a6fb3050740a5e84bc015136";
+            const char * gu_insts_sha  = "b43c7c1ad0dfa1f9f647c417d62e0c49d58139a68a89a6c6903175725b0fc26b";
+            const char * dn_xclbin_sha = "da8235fa3a44e3978cb89950d522fc9e1f0b155877e8e2e9ee9f13ef4a434df6";
+            const char * dn_insts_sha  = "5e04810aaaffae58d4dda2a502e25a2f71de9e820cd2f4486b748c3f3a596e7a";
+            if (gu_xclbin != nullptr && gu_insts != nullptr) {
+                ggml_backend_xdna_load_q8_role(ctx, ctx->q8_gate_up, "gate_up",
+                    gu_xclbin, gu_insts, gu_xclbin_sha, gu_insts_sha);
+            }
+            if (dn_xclbin != nullptr && dn_insts != nullptr) {
+                ggml_backend_xdna_load_q8_role(ctx, ctx->q8_down, "down",
+                    dn_xclbin, dn_insts, dn_xclbin_sha, dn_insts_sha);
+            }
+
+            // Self-test for the down role: same method, its own fixtures. The two roles use
+            // different row sizes (10,368 vs 2,880) and activation records (10,944 vs 3,040),
+            // so one passing does not imply the other.
+            if (ctx->q8_down.available && std::getenv("GGML_XDNA_Q8_SELFTEST_DOWN") != nullptr) {
+                auto slurp_d = [](const char * path, size_t expect, std::vector<uint8_t> & out) {
+                    std::ifstream f(path, std::ios::binary | std::ios::ate);
+                    if (!f) { std::fprintf(stderr, "XDNA_Q8_SELFTEST_DOWN cannot open %s\n", path); return false; }
+                    const auto n = static_cast<size_t>(f.tellg());
+                    if (expect != 0 && n != expect) {
+                        std::fprintf(stderr, "XDNA_Q8_SELFTEST_DOWN %s size %zu != %zu\n", path, n, expect);
+                        return false;
+                    }
+                    out.resize(n);
+                    f.seekg(0);
+                    return static_cast<bool>(f.read(reinterpret_cast<char *>(out.data()), static_cast<std::streamsize>(n)));
+                };
+                std::vector<uint8_t> w, a, ref;
+                const char * dir = std::getenv("GGML_XDNA_Q8_SELFTEST_DIR");
+                if (dir == nullptr) dir = ".";
+                std::string base(dir);
+                if (slurp_d((base + "/down_weights_transport.bin").c_str(), 26542080, w) &&
+                    slurp_d((base + "/activation.q8g64").c_str(), 10944, a) &&
+                    slurp_d((base + "/out_real_down.f32").c_str(), 10240, ref)) {
+                    std::vector<float> got(2560, 0.0f);
+                    const bool ran = ggml_backend_xdna_run_q8_role(ctx, ctx->q8_down,
+                        w.data(), w.size(), a.data(), a.size(), got.data(), got.size());
+                    if (!ran) {
+                        std::fprintf(stderr, "XDNA_Q8_SELFTEST_DOWN dispatch FAILED\n");
+                    } else {
+                        const float * expect = reinterpret_cast<const float *>(ref.data());
+                        double num = 0.0, den = 0.0, maxabs = 0.0;
+                        int finite = 0;
+                        for (size_t i = 0; i < got.size(); ++i) {
+                            if (std::isfinite(got[i])) ++finite;
+                            const double d = static_cast<double>(got[i]) - static_cast<double>(expect[i]);
+                            num += d * d; den += static_cast<double>(expect[i]) * static_cast<double>(expect[i]);
+                            if (std::fabs(d) > maxabs) maxabs = std::fabs(d);
+                        }
+                        const double nrmse = den > 0.0 ? std::sqrt(num / den) : 0.0;
+                        std::fprintf(stderr,
+                            "XDNA_Q8_SELFTEST_DOWN dispatch OK finite=%d/2560 nrmse=%.3e max_abs=%.6g\n",
+                            finite, nrmse, maxabs);
+                    }
+                }
+            }
+
+            // Self-test: exercise the dispatch on real blk.32 weights and compare with the
+            // float64 oracle produced by experiments/xdna-ffn-attribution-a0. Nothing in
+            // llama.cpp reaches this code path today, so this is the only way to know
+            // whether the backend's loading, packing and dispatch compute correctly.
+            if (ctx->q8_gate_up.available && std::getenv("GGML_XDNA_Q8_SELFTEST") != nullptr) {
+                auto slurp = [](const char * path, size_t expect, std::vector<uint8_t> & out) {
+                    std::ifstream f(path, std::ios::binary | std::ios::ate);
+                    if (!f) { std::fprintf(stderr, "XDNA_Q8_SELFTEST cannot open %s\n", path); return false; }
+                    const auto n = static_cast<size_t>(f.tellg());
+                    if (expect != 0 && n != expect) {
+                        std::fprintf(stderr, "XDNA_Q8_SELFTEST %s size %zu != %zu\n", path, n, expect);
+                        return false;
+                    }
+                    out.resize(n);
+                    f.seekg(0);
+                    return static_cast<bool>(f.read(reinterpret_cast<char *>(out.data()), static_cast<std::streamsize>(n)));
+                };
+                std::vector<uint8_t> w, a, ref;
+                const char * dir = std::getenv("GGML_XDNA_Q8_SELFTEST_DIR");
+                if (dir == nullptr) dir = ".";
+                std::string base(dir);
+                if (slurp((base + "/gate_weights_transport.bin").c_str(), 26542080, w) &&
+                    slurp((base + "/activation.q8g64").c_str(), 3040, a) &&
+                    slurp((base + "/out_real_gate.f32").c_str(), 36864, ref)) {
+                    std::vector<float> got(9216, 0.0f);
+                    const bool ran = ggml_backend_xdna_run_q8_role(ctx, ctx->q8_gate_up,
+                        w.data(), w.size(), a.data(), a.size(), got.data(), got.size());
+                    if (!ran) {
+                        std::fprintf(stderr, "XDNA_Q8_SELFTEST dispatch FAILED\n");
+                    } else {
+                        const float * expect = reinterpret_cast<const float *>(ref.data());
+                        double num = 0.0, den = 0.0, maxabs = 0.0;
+                        int finite = 0;
+                        for (size_t i = 0; i < got.size(); ++i) {
+                            if (std::isfinite(got[i])) ++finite;
+                            const double d = static_cast<double>(got[i]) - static_cast<double>(expect[i]);
+                            num += d * d; den += static_cast<double>(expect[i]) * static_cast<double>(expect[i]);
+                            if (std::fabs(d) > maxabs) maxabs = std::fabs(d);
+                        }
+                        const double nrmse = den > 0.0 ? std::sqrt(num / den) : 0.0;
+                        std::fprintf(stderr,
+                            "XDNA_Q8_SELFTEST dispatch OK finite=%d/9216 nrmse=%.3e max_abs=%.6g\n",
+                            finite, nrmse, maxabs);
+                    }
+                }
+            }
+
+            // Q4_K x Q8_G64 at M=9216, from the A8-16 v2 design. Same ABI as the two
+            // roles above (groups 1/3/4/5), different weight format: 1,520-byte rows.
+            const char * q4_xclbin = std::getenv("GGML_XDNA_Q4G64_M9216_XCLBIN");
+            const char * q4_insts  = std::getenv("GGML_XDNA_Q4G64_M9216_INSTS");
+            if (q4_xclbin != nullptr && q4_insts != nullptr) {
+                ggml_backend_xdna_load_q8_role(ctx, ctx->q4_g64_m9216, "q4_g64_m9216",
+                    q4_xclbin, q4_insts,
+                    "f7af9fc745abe38062823bcc65f60994bc3fc71387b64ebd2cb018946b1918af",
+                    "beee62a01032b96145b7c1629cb69984a22744872935eb8ca2eb46303b0e1bbb");
+            }
+        }
+
         // NPU1 integration: controlled one-shot W2IN block
         // Diagnostic-only one-shot W2IN block invocation; it remains off the
         // scheduler path and cannot affect ordinary backend initialization.
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-        ggml_backend_xdna_w2in_block_probe(ctx);
-#endif
 
         return true;
     } catch (const std::exception & e) {
@@ -1337,35 +1104,6 @@ static bool ggml_backend_xdna_init_kernel(
 // Input-gated W2IN one-shot diagnostic; compile-time isolated below.
 // is set, so supports_op(), the scheduler, graph partitioning, tensor shapes
 // and every other payload path in this backend stay untouched.
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-static bool ggml_backend_xdna_w2in_block_probe_read(
-        const std::string & path,
-        std::vector<uint8_t> & out) {
-    std::ifstream file(path, std::ios::binary | std::ios::ate);
-
-    if (!file) {
-        std::fprintf(stderr, "ggml_xdna: W2IN block probe: cannot open %s\n", path.c_str());
-        return false;
-    }
-
-    const std::streamsize size = file.tellg();
-
-    if (size <= 0) {
-        std::fprintf(stderr, "ggml_xdna: W2IN block probe: empty file %s\n", path.c_str());
-        return false;
-    }
-
-    out.resize(static_cast<size_t>(size));
-    file.seekg(0, std::ios::beg);
-
-    if (!file.read(reinterpret_cast<char *>(out.data()), size)) {
-        std::fprintf(stderr, "ggml_xdna: W2IN block probe: cannot read %s\n", path.c_str());
-        return false;
-    }
-
-    return true;
-}
-#endif
 
 // MANDATORY pre-launch ordering rule for every HOST_ONLY BO the host wrote.
 //
@@ -1388,274 +1126,6 @@ void ggml_backend_xdna_sync_host_written_bo(
         what);
 }
 
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-// Implementation of the env-gated one-shot W2IN block probe.
-//
-// W2IN one-shot: this body must run at most ONCE per process.
-// The process-wide std::once_flag guard lives in the wrapper below
-// (ggml_backend_xdna_w2in_block_probe). The body itself is unchanged by this
-// experiment: kernel, XCLBIN, instructions, BO flags, sync rule, opcode,
-// scheduler and the K=2560 profiles are all untouched.
-static void ggml_backend_xdna_w2in_block_probe_impl(
-        ggml_backend_xdna_backend_context * ctx) {
-    const char * spec = std::getenv("GGML_XDNA_W2IN_BLOCK_PROBE");
-
-    if (spec == nullptr || spec[0] == '\0') {
-        return;
-    }
-
-    // Dedicated-profile gate: the block ABI is only valid for the proven
-    // npu1/AIE2 W2IN package, so the probe refuses to run on any other
-    // profile. K=2560 (per-row and batched) is never touched by this path.
-    if (ctx == nullptr ||
-        ctx->kernel_profile != ggml_backend_xdna_kernel_profile::q4k_q8k_w2in_256) {
-        std::fprintf(
-            stderr,
-            "ggml_xdna: W2IN block probe: refusing to run on profile '%s'; "
-            "the block ABI belongs to profile 'q4k_q8k_w2in_256'\n",
-            ctx == nullptr
-                ? "(null)"
-                : ggml_backend_xdna_kernel_profile_name(ctx->kernel_profile));
-        return;
-    }
-
-    if (ctx == nullptr || ctx->device_context == nullptr ||
-        ctx->device_context->xrt_device == nullptr || ctx->kernel == nullptr ||
-        ctx->instructions.empty()) {
-        std::fprintf(stderr, "ggml_xdna: W2IN block probe: backend kernel not ready\n");
-        return;
-    }
-
-    std::vector<std::string> paths;
-    {
-        const std::string s(spec);
-        size_t start = 0;
-
-        while (true) {
-            const size_t comma = s.find(',', start);
-            paths.push_back(s.substr(start, comma == std::string::npos ? std::string::npos : comma - start));
-            if (comma == std::string::npos) {
-                break;
-            }
-            start = comma + 1;
-        }
-    }
-
-    if (paths.size() != 4) {
-        std::fprintf(stderr, "ggml_xdna: W2IN block probe: need <q8>,<compact>,<out>,<expected>\n");
-        return;
-    }
-
-    constexpr size_t q8_bytes      = 292;  // native block_q8_K
-    constexpr size_t compact_bytes = 32;   // one packed Q4_K nibble region
-    constexpr size_t out_bytes     = 192;  // 128-byte block + 64-byte sentinel
-
-    std::vector<uint8_t> q8;
-    std::vector<uint8_t> compact;
-    std::vector<uint8_t> expected;
-
-    if (!ggml_backend_xdna_w2in_block_probe_read(paths[0], q8) ||
-        !ggml_backend_xdna_w2in_block_probe_read(paths[1], compact) ||
-        !ggml_backend_xdna_w2in_block_probe_read(paths[3], expected)) {
-        return;
-    }
-
-    if (q8.size() != q8_bytes || compact.size() != compact_bytes || expected.size() != 128) {
-        std::fprintf(stderr,
-                     "ggml_xdna: W2IN block probe: unexpected payload sizes q8=%zu compact=%zu expected=%zu\n",
-                     q8.size(), compact.size(), expected.size());
-        return;
-    }
-
-    try {
-        xrt::device & device = *ctx->device_context->xrt_device;
-        xrt::kernel & kernel = *ctx->kernel;
-
-        const uint32_t instruction_count = static_cast<uint32_t>(ctx->instructions.size());
-        const size_t   instruction_bytes = static_cast<size_t>(instruction_count) * sizeof(uint32_t);
-
-        xrt::bo bo_instr(device, instruction_bytes, XCL_BO_FLAGS_CACHEABLE, kernel.group_id(1));
-        xrt::bo bo_q8   (device, q8_bytes,          XRT_BO_FLAGS_HOST_ONLY, kernel.group_id(3));
-        xrt::bo bo_comp (device, compact_bytes,     XRT_BO_FLAGS_HOST_ONLY, kernel.group_id(4));
-        xrt::bo bo_out  (device, out_bytes,         XRT_BO_FLAGS_HOST_ONLY, kernel.group_id(5));
-
-        void * buf_instr = bo_instr.map<void *>();
-        void * buf_q8    = bo_q8.map<void *>();
-        void * buf_comp  = bo_comp.map<void *>();
-        uint8_t * buf_out = bo_out.map<uint8_t *>();
-
-        std::memcpy(buf_instr, ctx->instructions.data(), instruction_bytes);
-        std::memcpy(buf_q8, q8.data(), q8_bytes);
-        std::memcpy(buf_comp, compact.data(), compact_bytes);
-        std::memset(buf_out, 0xCC, out_bytes);
-
-        std::fprintf(stderr,
-                     "ggml_xdna: W2IN block probe: kernel=%s instruction_words=%u "
-                     "groups=1:%d,3:%d,4:%d,5:%d\n",
-                     ctx->kernel_name.c_str(), instruction_count,
-                     kernel.group_id(1), kernel.group_id(3),
-                     kernel.group_id(4), kernel.group_id(5));
-        std::fprintf(stderr,
-                     "ggml_xdna: W2IN block probe: host_policy opcode=3 "
-                     "instr_bo=cacheable data_bos=host_only live_group_id=true\n");
-
-        // MANDATORY host ordering rule: flush every host-written HOST_ONLY BO to the
-        // device before the launch, including the prefilled output BO.
-        ggml_backend_xdna_sync_host_written_bo(bo_instr, "instruction BO (CACHEABLE)");
-        ggml_backend_xdna_sync_host_written_bo(bo_q8,    "q8 HOST_ONLY");
-        ggml_backend_xdna_sync_host_written_bo(bo_comp,  "compact HOST_ONLY");
-        ggml_backend_xdna_sync_host_written_bo(bo_out,   "output HOST_ONLY (prefilled 0xCC, mandatory)");
-
-        constexpr unsigned int opcode = 3;
-
-        auto run = kernel(opcode, bo_instr, instruction_count, bo_q8, bo_comp, bo_out);
-        const ert_cmd_state completion_state = ggml_backend_xdna_wait_run(run, GGML_XDNA_ERT_WAIT_LIMIT);
-        if (completion_state != ERT_CMD_STATE_COMPLETED) {
-            std::fprintf(stderr, "ggml_xdna: ggml_backend_xdna_w2in_block_probe_impl path=W2IN state=%d expected=%d\n",
-                         static_cast<int>(completion_state), static_cast<int>(ERT_CMD_STATE_COMPLETED));
-            return;
-        }
-
-        // FIRST read, immediately after run.wait(), before any other BO operation.
-        size_t first_mismatch = 0;
-        for (size_t i = 0; i < 128; ++i) {
-            if (buf_out[i] != expected[i]) {
-                ++first_mismatch;
-            }
-        }
-
-        unsigned char first_sha[GGML_XDNA_SHA256_DIGEST_SIZE];
-        char first_hex[GGML_XDNA_SHA256_DIGEST_SIZE * 2 + 1];
-        ggml_xdna_sha256_hash(first_sha, buf_out, 128);
-        ggml_backend_xdna_format_sha256(first_sha, first_hex);
-
-        // Observation point only (documented as a cache operation, never a wait;
-        // it measures 0 us on this host). Not required for visibility once the
-        // pre-launch flush above has happened.
-        bo_out.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
-
-
-        unsigned char got_sha[GGML_XDNA_SHA256_DIGEST_SIZE];
-        unsigned char want_sha[GGML_XDNA_SHA256_DIGEST_SIZE];
-        char got_hex[GGML_XDNA_SHA256_DIGEST_SIZE * 2 + 1];
-        char want_hex[GGML_XDNA_SHA256_DIGEST_SIZE * 2 + 1];
-
-        ggml_xdna_sha256_hash(got_sha, buf_out, 128);
-        ggml_xdna_sha256_hash(want_sha, expected.data(), expected.size());
-        ggml_backend_xdna_format_sha256(got_sha, got_hex);
-        ggml_backend_xdna_format_sha256(want_sha, want_hex);
-
-        size_t mismatch = 0;
-        for (size_t i = 0; i < 128; ++i) {
-            if (buf_out[i] != expected[i]) {
-                ++mismatch;
-            }
-        }
-
-        bool sentinel_ok = true;
-        for (size_t i = 128; i < out_bytes; ++i) {
-            if (buf_out[i] != 0xCC) {
-                sentinel_ok = false;
-                break;
-            }
-        }
-
-        bool all_cc = true;
-        for (size_t i = 0; i < 128; ++i) {
-            if (buf_out[i] != 0xCC) {
-                all_cc = false;
-                break;
-            }
-        }
-
-        std::fprintf(stderr,
-                     "ggml_xdna: W2IN block probe: profile=%s abi=q8(292)+compact(32)->out(128) ",
-                     "submission=1 launches=1 run_state=%d %s\n",
-                     ggml_backend_xdna_kernel_profile_name(ctx->kernel_profile),
-                     static_cast<int>(completion_state),
-                     static_cast<int>(completion_state) == 4
-                         ? "(ERT_CMD_STATE_COMPLETED)"
-                         : "(unexpected)");
-        std::fprintf(stderr,
-                     "ggml_xdna: W2IN block probe: first_read_after_wait sha256=%s mismatch_bytes=%zu golden=%s\n",
-                     first_hex, first_mismatch,
-                     first_mismatch == 0 ? "true" : "false");
-        std::fprintf(stderr, "ggml_xdna: W2IN block probe: first_read_sha256=%s\n", first_hex);
-        std::fprintf(stderr, "ggml_xdna: W2IN block probe: after_sync_read_sha256=%s\n", got_hex);
-        std::fprintf(stderr, "ggml_xdna: W2IN block probe: expected_sha256=%s\n", want_hex);
-        std::fprintf(stderr, "ggml_xdna: W2IN block probe: first_read_golden=%s\n",
-                     first_mismatch == 0 ? "true" : "false");
-        std::fprintf(stderr,
-                     "ggml_xdna: W2IN block probe: golden_match=%s mismatch_bytes=%zu "
-                     "sentinel_ok=%s all_0xCC=%s\n",
-                     mismatch == 0 ? "true" : "false", mismatch,
-                     sentinel_ok ? "true" : "false", all_cc ? "true" : "false");
-
-        std::fprintf(stderr, "ggml_xdna: W2IN block probe: int32=");
-        for (size_t i = 0; i < 32; ++i) {
-            int32_t value = 0;
-            std::memcpy(&value, buf_out + i * sizeof(int32_t), sizeof(value));
-            std::fprintf(stderr, "%s%d", i == 0 ? "" : ",", value);
-        }
-        std::fprintf(stderr, "\n");
-
-        std::ofstream out_file(paths[2], std::ios::binary | std::ios::trunc);
-        if (out_file) {
-            out_file.write(reinterpret_cast<const char *>(buf_out),
-                           static_cast<std::streamsize>(out_bytes));
-            out_file.close();
-        } else {
-            std::fprintf(stderr, "ggml_xdna: W2IN block probe: cannot write %s\n", paths[2].c_str());
-        }
-
-        return;
-    } catch (const std::exception & e) {
-        std::fprintf(stderr, "ggml_xdna: W2IN block probe failed: %s\n", e.what());
-    } catch (...) {
-        std::fprintf(stderr, "ggml_xdna: W2IN block probe failed: unknown error\n");
-    }
-}
-
-// W2IN one-shot - process-wide one-shot guard.
-//
-// llama.cpp initializes the XDNA ACCEL backend twice in one process, so the
-// env-gated block probe used to run (and submit to the NPU) once per
-// initialization. This wrapper makes the probe execute at most once per
-// process, using a process-wide std::once_flag: exactly one caller runs the
-// implementation, every other caller returns without touching the device.
-//
-// Scope: the guard ONLY wraps GGML_XDNA_W2IN_BLOCK_PROBE. When that variable
-// is unset the guard is not consumed and backend initialization proceeds
-// exactly as before (the call site in init_kernel is unchanged, and the rest
-// of init_kernel always runs).
-static void ggml_backend_xdna_w2in_block_probe(
-        ggml_backend_xdna_backend_context * ctx) {
-    const char * spec = std::getenv("GGML_XDNA_W2IN_BLOCK_PROBE");
-
-    if (spec == nullptr || spec[0] == '\0') {
-        // Not requested: do not consume the one-shot, do not log, and leave
-        // normal backend initialization untouched.
-        return;
-    }
-
-    static std::once_flag once;
-    static std::atomic<unsigned> calls{0};
-
-    const unsigned call = calls.fetch_add(1) + 1;
-
-    if (call > 1) {
-        std::fprintf(
-            stderr,
-            "ggml_xdna: W2IN block probe: call #%u suppressed by the process-wide "
-            "one-shot guard (probe already executed in this process)\n",
-            call);
-    }
-
-    std::call_once(once, [ctx]() {
-        ggml_backend_xdna_w2in_block_probe_impl(ctx);
-    });
-}
-#endif
 
 
 static bool ggml_backend_xdna_load_instructions(
@@ -2073,9 +1543,21 @@ static const char * ggml_backend_xdna_get_name(ggml_backend_t backend) {
     return GGML_XDNA_NAME;
 }
 
+#if defined(GGML_XDNA_FFN_HOST_TEST)
+struct ggml_backend_xdna_ffn_test_owner {
+    ggml_backend_xdna_context device_context;
+    ggml_backend_device device{};
+    ggml_backend_reg reg{};
+};
+#endif
+
 static void ggml_backend_xdna_free(ggml_backend_t backend) {
     auto * ctx =
         static_cast<ggml_backend_xdna_backend_context *>(backend->context);
+#if defined(GGML_XDNA_FFN_HOST_TEST)
+    auto * test_owner = ctx == nullptr ? nullptr :
+        static_cast<ggml_backend_xdna_ffn_test_owner *>(ctx->atomic_ffn_test_owner);
+#endif
 
 
     std::unique_lock<std::mutex> device_state_lock;
@@ -2096,9 +1578,6 @@ static void ggml_backend_xdna_free(ggml_backend_t backend) {
                 stderr,
                 "ggml_xdna: backend/device profile mismatch during free\n");
         }
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-        if (std::getenv("GGML_XDNA_INSTANCE_TRACE") != nullptr) std::fprintf(stderr, "XDNA_BACKEND_INSTANCE FREE backend_id=%llu active_backend_count_before=%zu device_ctx=%p xrt_device=%p\n", static_cast<unsigned long long>(ctx->backend_instance_id), device_ctx->active_backend_count, static_cast<void *>(device_ctx), static_cast<void *>(device_ctx->xrt_device.get()));
-#endif
 
         if (device_ctx->active_backend_count == 0) {
             std::fprintf(
@@ -2109,9 +1588,6 @@ static void ggml_backend_xdna_free(ggml_backend_t backend) {
             --device_ctx->active_backend_count;
         }
 
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-        if (std::getenv("GGML_XDNA_INSTANCE_TRACE") != nullptr) std::fprintf(stderr, "XDNA_BACKEND_INSTANCE FREE backend_id=%llu active_backend_count_after=%zu\n", static_cast<unsigned long long>(ctx->backend_instance_id), device_ctx->active_backend_count);
-#endif
         if (device_ctx->active_backend_count == 0) {
             device_ctx->active_profile =
                 ggml_backend_xdna_kernel_profile::none;
@@ -2120,83 +1596,18 @@ static void ggml_backend_xdna_free(ggml_backend_t backend) {
             device_ctx->q4_m1024_available = false;
             device_ctx->q4_m4096_available = false;
             device_ctx->q4_m8192_available = false;
+            device_ctx->task369_offline_scheduler_preflight = false;
         }
 
         ctx->device_profile_registered = false;
     }
 
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-    if (ctx != nullptr && ctx->kernel_profile == ggml_backend_xdna_kernel_profile::q4k_q8k_k2560) {
-        std::fprintf(stderr, "ggml_xdna: ledger accepted=%llu batched_m9216=%llu batched_m4096=%llu batched_m8192=%llu batched_m1024=%llu fallback=%llu xrt_runs=%llu run_waits=%llu q4_to_device=%llu q8_to_device=%llu output_from_device=%llu\n",
-            static_cast<unsigned long long>(ctx->accepted_q4_nodes), static_cast<unsigned long long>(ctx->batched_m9216), static_cast<unsigned long long>(ctx->batched_m4096), static_cast<unsigned long long>(ctx->batched_m8192), static_cast<unsigned long long>(ctx->batched_m1024), static_cast<unsigned long long>(ctx->fallback_rows), static_cast<unsigned long long>(ctx->xrt_runs), static_cast<unsigned long long>(ctx->run_waits), static_cast<unsigned long long>(ctx->q4_to_device), static_cast<unsigned long long>(ctx->q8_to_device), static_cast<unsigned long long>(ctx->output_from_device));
-    }
-
-    if (ctx != nullptr && ctx->kernel_profile == ggml_backend_xdna_kernel_profile::q4k_q8k_k2560) {
-        size_t cache_bytes_total = 0;
-        for (const auto & kv : ctx->q4_cache.entries) {
-            cache_bytes_total += kv.second.transport.size();
-        }
-
-        std::fprintf(stderr,
-            "ggml_xdna: q4_cache enabled=%d entries=%zu bytes=%zu hits=%llu misses=%llu hits_m9216=%llu hits_m4096=%llu hits_m8192=%llu hits_m1024=%llu blocks_converted=%llu native_bytes_converted=%llu transport_bytes_generated=%llu transport_bytes_copied=%llu\n",
-            ctx->q4_cache.enabled ? 1 : 0,
-            ctx->q4_cache.entries.size(),
-            cache_bytes_total,
-            static_cast<unsigned long long>(ctx->q4_cache.hits),
-            static_cast<unsigned long long>(ctx->q4_cache.misses),
-            static_cast<unsigned long long>(ctx->q4_cache.hits_m9216),
-            static_cast<unsigned long long>(ctx->q4_cache.hits_m4096),
-            static_cast<unsigned long long>(ctx->q4_cache.hits_m8192),
-            static_cast<unsigned long long>(ctx->q4_cache.hits_m1024),
-            static_cast<unsigned long long>(ctx->q4_cache.blocks_converted),
-            static_cast<unsigned long long>(ctx->q4_cache.native_bytes_converted),
-            static_cast<unsigned long long>(ctx->q4_cache.transport_bytes_generated),
-            static_cast<unsigned long long>(ctx->q4_cache.transport_bytes_copied));
-
-        std::fprintf(stderr,
-            "ggml_xdna: persistent_weight_bos enabled=%d tensors=%zu bytes=%zu creates=%llu reuses=%llu failures=%llu cap_hits=%llu\n",
-            ctx->q4_weight_bo_enabled ? 1 : 0,
-            ctx->q4_m9216_weight_bos.size(),
-            ctx->q4_weight_bo_bytes,
-            static_cast<unsigned long long>(ctx->weight_bo_creates),
-            static_cast<unsigned long long>(ctx->weight_bo_reuses),
-            static_cast<unsigned long long>(ctx->weight_bo_failures),
-            static_cast<unsigned long long>(ctx->weight_bo_cap_hits));
-
-        std::fprintf(stderr,
-            "ggml_xdna: timers_ms q4_conversion=%.3f q4_cached_memcpy=%.3f q4_sync=%.3f q8_quant=%.3f q8_sync=%.3f xrt_submit_wait=%.3f output=%.3f\n",
-            ctx->timers.q4_conversion_ms,
-            ctx->timers.q4_cached_memcpy_ms,
-            ctx->timers.q4_sync_ms,
-            ctx->timers.q8_quant_ms,
-            ctx->timers.q8_sync_ms,
-            ctx->timers.xrt_submit_wait_ms,
-            ctx->timers.output_ms);
-    }
-
-        static const char * shape_names[] = {"M9216", "M4096", "M8192", "M1024"};
-        for (size_t i = 0; i < 4; ++i) {
-            const auto & t = ctx->shape_timing[i];
-            std::fprintf(stderr, "ggml_xdna: xrt_shape=%s ops=%llu submit_ms=%.3f submit_avg_ms=%.6f wait_ms=%.3f wait_avg_ms=%.6f combined_ms=%.3f\n", shape_names[i], static_cast<unsigned long long>(t.ops), t.submit_ms, t.ops ? t.submit_ms / t.ops : 0.0, t.wait_ms, t.ops ? t.wait_ms / t.ops : 0.0, t.submit_ms + t.wait_ms);
-        }
-
-#endif
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-    ggml_backend_xdna_teardown_marker("AFTER_FREE_DIAGNOSTICS");
-#endif
     // Q4 XCLBIN/context references are device-scoped; kernels and BOs remain local.
     // Other profiles retain their backend-owned XRT resources.
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-    ggml_backend_xdna_teardown_marker("BEFORE_CTX_DELETE");
-#endif
     delete ctx;
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-    ggml_backend_xdna_teardown_marker("AFTER_CTX_DELETE");
-    ggml_backend_xdna_teardown_marker("BEFORE_BACKEND_DELETE");
-#endif
     delete backend;
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-    ggml_backend_xdna_teardown_marker("AFTER_BACKEND_DELETE");
+#if defined(GGML_XDNA_FFN_HOST_TEST)
+    delete test_owner;
 #endif
 }
 
@@ -2234,9 +1645,6 @@ static bool ggml_backend_xdna_run_batched_shape(
 #if defined(GGML_XDNA_RUNTIME_TRACE)
         , const ggml_backend_xdna_runtime_trace_node * trace_node
 #endif
- #if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-        , const struct ggml_tensor * node, int graph_node_index, uint64_t causal_sequence_id, bool causal_selected
- #endif
         );
 
 static bool ggml_backend_xdna_run_q4k_q8k_k2560_m9216(
@@ -2247,9 +1655,6 @@ static bool ggml_backend_xdna_run_q4k_q8k_k2560_m9216(
         size_t activation_elements,
         float * result,
         size_t result_bytes
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-        , const struct ggml_tensor * node, int graph_node_index, uint64_t causal_sequence_id, bool causal_selected
-#endif
 #if defined(GGML_XDNA_RUNTIME_TRACE)
         , const ggml_backend_xdna_runtime_trace_node * trace_node
 #endif
@@ -2265,375 +1670,117 @@ static bool ggml_backend_xdna_is_view_op(enum ggml_op op) {
         op == GGML_OP_TRANSPOSE;
 }
 
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-static std::atomic<uint64_t> ggml_backend_xdna_m9216_submission_sequence{0};
 
-static const char * ggml_backend_xdna_ert_cmd_state_name(ert_cmd_state state) {
-    switch (state) {
-        case ERT_CMD_STATE_NEW: return "ERT_CMD_STATE_NEW";
-        case ERT_CMD_STATE_QUEUED: return "ERT_CMD_STATE_QUEUED";
-        case ERT_CMD_STATE_RUNNING: return "ERT_CMD_STATE_RUNNING";
-        case ERT_CMD_STATE_COMPLETED: return "ERT_CMD_STATE_COMPLETED";
-        case ERT_CMD_STATE_ERROR: return "ERT_CMD_STATE_ERROR";
-        case ERT_CMD_STATE_ABORT: return "ERT_CMD_STATE_ABORT";
-        case ERT_CMD_STATE_SUBMITTED: return "ERT_CMD_STATE_SUBMITTED";
-        case ERT_CMD_STATE_TIMEOUT: return "ERT_CMD_STATE_TIMEOUT";
-        case ERT_CMD_STATE_NORESPONSE: return "ERT_CMD_STATE_NORESPONSE";
-        case ERT_CMD_STATE_SKERROR: return "ERT_CMD_STATE_SKERROR";
-        case ERT_CMD_STATE_SKCRASHED: return "ERT_CMD_STATE_SKCRASHED";
-        case ERT_CMD_STATE_MAX: return "ERT_CMD_STATE_MAX";
-        default: return "UNKNOWN";
+static bool ggml_backend_xdna_atomic_tensor_to_host(
+        const ggml_tensor * tensor, std::vector<uint8_t> * storage) {
+    if (tensor == nullptr || storage == nullptr) return false;
+    const size_t bytes = ggml_nbytes(tensor);
+    if (bytes == 0) return false;
+    storage->resize(bytes);
+    if (tensor->buffer != nullptr) {
+        ggml_backend_tensor_get(tensor, storage->data(), 0, bytes);
+        return true;
     }
+    if (tensor->data == nullptr) return false;
+    std::memcpy(storage->data(), tensor->data, bytes);
+    return true;
 }
 
-static void ggml_backend_xdna_m9216_digest(
-        const void * data, size_t bytes, char out[65]) {
-    unsigned char digest[GGML_XDNA_SHA256_DIGEST_SIZE];
-    ggml_xdna_sha256_hash(digest, static_cast<const unsigned char *>(data), bytes);
-    ggml_backend_xdna_format_sha256(digest, out);
+// The exact set of shapes a kernel exists for. One helper governs the widening, the
+// REQUIRE_NPU guard and the per-key census, so the three cannot drift apart.
+static bool ggml_backend_xdna_is_npu_shape(enum ggml_type type, int64_t k, int64_t m) {
+    if (type != GGML_TYPE_Q4_K) return false;
+    return (k == 2560 && m == 9216) || (k == 9216 && m == 2560);
 }
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-static constexpr const char * GGML_XDNA_Q4K_INSTRUCTION_ENVS[] = {
-    "GGML_XDNA_Q4K_M1024_INSTS", "GGML_XDNA_Q4K_M4096_INSTS",
-    "GGML_XDNA_Q4K_M8192_INSTS", "GGML_XDNA_Q4K_M9216_INSTS", "GGML_XDNA_GATE_UP_INSTS",
+
+// Refusals per (type, K, M): the acceptance criterion is zero on the shapes above, and an
+// aggregate count cannot express that.
+struct ggml_backend_xdna_shape_stat {
+    std::atomic<long long> refused{0};
+    std::atomic<long long> ran{0};
 };
-
-static unsigned long ggml_backend_xdna_profile_process_id() {
-#if defined(_WIN32)
-    return static_cast<unsigned long>(GetCurrentProcessId());
-#else
-    return static_cast<unsigned long>(getpid());
-#endif
+static std::mutex & ggml_backend_xdna_stats_mutex() {
+    static std::mutex m;
+    return m;
 }
-
-static const char * ggml_backend_xdna_q4_control_conflicting_env(bool allow_host_preflight_gate = false);
-static const char * ggml_backend_xdna_profile_environment_error(bool allow_host_preflight_gate = false) {
-    const char * gate = std::getenv("GGML_XDNA_DIAG_Q4_ORD7_AT_ORD8");
-    const char * host_gate = std::getenv("GGML_XDNA_DIAG_A7H2_HOST_PREFLIGHT_ONLY");
-    if (host_gate != nullptr && std::strcmp(host_gate, "1") != 0) return "host_preflight_gate_invalid";
-    if (gate == nullptr || std::strcmp(gate, "1") != 0) return "control_gate_not_1";
-    const char * runtime_xclbin = std::getenv("GGML_XDNA_Q4K_RUNTIME_XCLBIN");
-    if (runtime_xclbin == nullptr || runtime_xclbin[0] == '\0') return "runtime_xclbin_unset";
-    const std::string expected_params = std::string("profile=q4k_q8k_k2560;") + runtime_xclbin;
-    const char * params = std::getenv("GGML_XDNA_BACKEND_PARAMS");
-    if (params == nullptr || std::strcmp(params, expected_params.c_str()) != 0) return "backend_params_mismatch";
-    for (size_t i = 0; i < 4; ++i) {
-        const char * instructions = std::getenv(GGML_XDNA_Q4K_INSTRUCTION_ENVS[i]);
-        if (instructions == nullptr || instructions[0] == '\0') return GGML_XDNA_Q4K_INSTRUCTION_ENVS[i];
-    }
-    if (std::getenv("GGML_XDNA_DIAG_STOP_AFTER_XRT_MODULE_PREFLIGHT") != nullptr) return "stop_gate_must_be_unset";
-    if (std::getenv("GGML_XDNA_Q4K_PERSISTENT_WEIGHTS") == nullptr ||
-        std::strcmp(std::getenv("GGML_XDNA_Q4K_PERSISTENT_WEIGHTS"), "0") != 0) return "persistent_weights_must_be_0";
-    if (std::getenv("GGML_XDNA_Q4K_TRANSPORT_CACHE") == nullptr ||
-        std::strcmp(std::getenv("GGML_XDNA_Q4K_TRANSPORT_CACHE"), "0") != 0) return "transport_cache_must_be_0";
-    return ggml_backend_xdna_q4_control_conflicting_env(allow_host_preflight_gate);
+static std::map<std::string, ggml_backend_xdna_shape_stat> & ggml_backend_xdna_stats() {
+    // Deliberately leaked: the dumping flusher is a global and would otherwise run after this
+    // map is destroyed, which reads freed std::string objects and prints empty keys.
+    static auto * s = new std::map<std::string, ggml_backend_xdna_shape_stat>();
+    return *s;
 }
-
-static bool ggml_backend_xdna_profile_preflight(
-        const char * resolved_params,
-        ggml_backend_xdna_kernel_profile profile,
-        ggml_xdna::q4_artifact_profile q4_artifact_profile,
-        const std::string & parsed_xclbin_path,
-        bool allow_host_preflight_gate,
-        const char ** failure_reason_out) {
-    const auto * selected_artifacts = ggml_xdna::q4_artifacts(q4_artifact_profile);
-    if (selected_artifacts == nullptr) return false;
-    const unsigned long pid = ggml_backend_xdna_profile_process_id();
-    std::fprintf(stderr, "XDNA_PROFILE_PROFILE_PREFLIGHT_START pid=%lu\n", pid);
-    const char * backend_params = std::getenv("GGML_XDNA_BACKEND_PARAMS");
-    const char * runtime_xclbin = std::getenv("GGML_XDNA_Q4K_RUNTIME_XCLBIN");
-    const std::string expected_params = runtime_xclbin != nullptr
-        ? std::string("profile=q4k_q8k_k2560;") + runtime_xclbin : std::string();
-    const bool profile_ok = backend_params != nullptr && !expected_params.empty() &&
-        std::strcmp(backend_params, expected_params.c_str()) == 0 &&
-        resolved_params != nullptr && std::strcmp(resolved_params, expected_params.c_str()) == 0 &&
-        profile == ggml_backend_xdna_kernel_profile::q4k_q8k_k2560 &&
-        parsed_xclbin_path == runtime_xclbin;
-    const char * profile_reason = "validated";
-    if (backend_params == nullptr) profile_reason = "backend_params_unset";
-    else if (runtime_xclbin == nullptr || runtime_xclbin[0] == '\0') profile_reason = "runtime_xclbin_unset";
-    else if (std::strcmp(backend_params, expected_params.c_str()) != 0) profile_reason = "backend_params_mismatch";
-    else if (resolved_params == nullptr || std::strcmp(resolved_params, expected_params.c_str()) != 0) profile_reason = "resolved_params_mismatch";
-    else if (profile != ggml_backend_xdna_kernel_profile::q4k_q8k_k2560) profile_reason = "profile_not_q4k_q8k_k2560";
-    else if (parsed_xclbin_path != runtime_xclbin) profile_reason = "parsed_xclbin_path_mismatch";
-    std::fprintf(stderr, "XDNA_PROFILE_PROFILE_SELECTED_CORRECTLY=%s pid=%lu reason=%s\n",
-        profile_ok ? "YES" : "NO", pid, profile_reason);
-
-    bool artifacts_ok = profile_ok;
-    const char * artifact_reason = profile_ok ? "validated" : "profile_precondition_failed";
-    unsigned char digest[GGML_XDNA_SHA256_DIGEST_SIZE];
-    if (artifacts_ok && !ggml_backend_xdna_hash_file_sha256(runtime_xclbin, digest)) {
-        artifacts_ok = false;
-        artifact_reason = "xclbin_unreadable";
+static void ggml_backend_xdna_stats_record(enum ggml_type type, int64_t k, int64_t m, bool ran) {
+    char key[96];
+    std::snprintf(key, sizeof(key), "type=%d K=%lld M=%lld", static_cast<int>(type),
+                  static_cast<long long>(k), static_cast<long long>(m));
+    std::lock_guard<std::mutex> lock(ggml_backend_xdna_stats_mutex());
+    auto & st = ggml_backend_xdna_stats()[key];
+    if (ran) { ++st.ran; } else { ++st.refused; }
+}
+static void ggml_backend_xdna_stats_dump(const char * where) {
+    std::lock_guard<std::mutex> lock(ggml_backend_xdna_stats_mutex());
+    if (ggml_backend_xdna_stats().empty()) return;
+    std::fprintf(stderr, "XDNA_SHAPE_STATS (%s)\n", where);
+    for (const auto & kv : ggml_backend_xdna_stats()) {
+        std::fprintf(stderr, "XDNA_SHAPE_STATS   %-28s ran=%lld refused=%lld\n", kv.first.c_str(),
+                     static_cast<long long>(kv.second.ran.load()),
+                     static_cast<long long>(kv.second.refused.load()));
     }
-    if (artifacts_ok) {
-        char actual[GGML_XDNA_SHA256_DIGEST_SIZE * 2 + 1];
-        ggml_backend_xdna_format_sha256(digest, actual);
-        if (std::strcmp(actual, selected_artifacts->xclbin_sha256) != 0) {
-            artifacts_ok = false;
-            artifact_reason = "xclbin_sha256_mismatch";
+}
+struct ggml_backend_xdna_stats_flusher {
+    ~ggml_backend_xdna_stats_flusher() { ggml_backend_xdna_stats_dump("exit"); }
+};
+static ggml_backend_xdna_stats_flusher g_xdna_stats_flusher;
+
+static bool ggml_backend_xdna_bo_buft_enabled();
+
+// Numerical spot check for one Q4_K stream, run once per (backend instance, M).
+// The reference activation is rebuilt from src1 with the same quantiser the kernel uses, so no
+// internal BO has to be threaded out of the dispatch paths.
+static void ggml_backend_xdna_spotcheck_q4k(
+        ggml_backend_xdna_backend_context * bctx, const ggml_tensor * src0,
+        const ggml_tensor * src1, const ggml_tensor * dst, int64_t m, int64_t k,
+        bool is_last_col = false) {
+    if (std::getenv("GGML_XDNA_SPOTCHECK") == nullptr) return;
+    if (bctx == nullptr || src0 == nullptr || src1 == nullptr || dst == nullptr || dst->data == nullptr) return;
+    // One key per (M, prefill-last-column): the last column of an ubatch exercises the column
+    // offset, which column 0 never does.
+    if (!bctx->spotchecked_m.insert(m * 2 + (is_last_col ? 1 : 0)).second) return;
+    if (src0->type != GGML_TYPE_Q4_K || k % QK_K != 0) return;
+
+    const int64_t k_blocks = k / QK_K;
+    const int64_t rows[4] = { 0, 1, 4, m - 1 };
+    const auto * w_blocks = static_cast<const block_q4_K *>(src0->data);
+    const auto * npu_out  = static_cast<const float *>(dst->data);
+
+    std::vector<block_q8_K> q8(static_cast<size_t>(k_blocks));
+    quantize_row_q8_K_ref(static_cast<const float *>(src1->data), q8.data(), k);
+    std::vector<float> a(static_cast<size_t>(k)), w(static_cast<size_t>(k));
+    dequantize_row_q8_K(q8.data(), a.data(), k);
+
+    float worst = 0.0f;
+    for (int ci = 0; ci < 4; ++ci) {
+        const int64_t r = rows[ci];
+        if (r < 0 || r >= m) continue;
+        dequantize_row_q4_K(w_blocks + r * k_blocks, w.data(), k);
+        double ref = 0.0;
+        for (int64_t i = 0; i < k; ++i) {
+            ref += static_cast<double>(w[size_t(i)]) * static_cast<double>(a[size_t(i)]);
         }
+        const float d = std::fabs(npu_out[r] - static_cast<float>(ref));
+        if (d > worst) worst = d;
+        std::fprintf(stderr, "%s M=%lld row=%lld npu=%f ref=%f diff=%g\n",
+                     is_last_col ? "XDNA_SPOTCHECK_PREFILL_LASTCOL" : "XDNA_SPOTCHECK",
+                     static_cast<long long>(m), static_cast<long long>(r),
+                     static_cast<double>(npu_out[r]), ref, static_cast<double>(d));
     }
-    for (size_t i = 0; artifacts_ok && i < 4; ++i) {
-        const char * configured = std::getenv(GGML_XDNA_Q4K_INSTRUCTION_ENVS[i]);
-        if (configured == nullptr || configured[0] == '\0') {
-            artifacts_ok = false;
-            artifact_reason = GGML_XDNA_Q4K_INSTRUCTION_ENVS[i];
-            break;
-        }
-        if (!ggml_backend_xdna_hash_file_sha256(configured, digest)) {
-            artifacts_ok = false;
-            artifact_reason = "instruction_file_unreadable";
-            break;
-        }
-        char actual[GGML_XDNA_SHA256_DIGEST_SIZE * 2 + 1];
-        ggml_backend_xdna_format_sha256(digest, actual);
-        if (std::strcmp(actual, selected_artifacts->instruction_sha256[i]) != 0) {
-            artifacts_ok = false;
-            artifact_reason = "instruction_sha256_mismatch";
-            break;
-        }
-    }
-    if (artifacts_ok && selected_artifacts->instruction_sha256[4] != nullptr) {
-        const char * configured = std::getenv("GGML_XDNA_GATE_UP_INSTS");
-        if (configured == nullptr || configured[0] == '\0' || !ggml_backend_xdna_hash_file_sha256(configured, digest)) {
-            artifacts_ok = false;
-            artifact_reason = "GGML_XDNA_GATE_UP_INSTS";
-        } else {
-            char actual[GGML_XDNA_SHA256_DIGEST_SIZE * 2 + 1];
-            ggml_backend_xdna_format_sha256(digest, actual);
-            if (std::strcmp(actual, selected_artifacts->instruction_sha256[4]) != 0) {
-                artifacts_ok = false;
-                artifact_reason = "gate_up_instruction_sha256_mismatch";
-            }
-        }
-    }
-    std::fprintf(stderr, "XDNA_PROFILE_PROFILE_ARTIFACTS_VERIFIED=%s pid=%lu reason=%s\n",
-        artifacts_ok ? "YES" : "NO", pid, artifact_reason);
-
-    const char * config_reason = ggml_backend_xdna_profile_environment_error(allow_host_preflight_gate);
-    const bool config_ok = profile_ok && artifacts_ok && config_reason == nullptr;
-    if (config_reason == nullptr && !profile_ok) config_reason = "profile_not_validated";
-    if (config_reason == nullptr && !artifacts_ok) config_reason = "artifacts_not_validated";
-    std::fprintf(stderr, "XDNA_PROFILE_Q4_CONTROL_CONFIG_VALID=%s pid=%lu reason=%s\n",
-        config_ok ? "YES" : "NO", pid, config_ok ? "validated" : config_reason);
-    const bool pass = profile_ok && artifacts_ok && config_ok;
-    const char * final_reason = pass ? "validated" :
-        (!profile_ok ? profile_reason : (!artifacts_ok ? artifact_reason : config_reason));
-    if (failure_reason_out != nullptr) *failure_reason_out = pass ? nullptr : final_reason;
-    std::fprintf(stderr, "XDNA_PROFILE_PROFILE_PREFLIGHT_RESULT=%s pid=%lu reason=%s\n",
-        pass ? "PASS" : "FAIL", pid, final_reason);
-    std::fflush(stderr);
-    return pass;
+    std::fprintf(stderr, "%s M=%lld worst=%g\n",
+                 is_last_col ? "XDNA_SPOTCHECK_PREFILL_LASTCOL" : "XDNA_SPOTCHECK", static_cast<long long>(m),
+                 static_cast<double>(worst));
 }
 
-static void ggml_backend_xdna_log_host_only_stop(
-        bool preflight_passed, const char * failure_reason) {
-    std::fprintf(stderr,
-        "XDNA_HOST_PREFLIGHT_STOP pid=%lu stage=AFTER_PROFILE_PREFLIGHT preflight=%s backend_context_created=NO computational_xrt_setup=NOT_REACHED backend_return=NULL reason=%s",
-        ggml_backend_xdna_profile_process_id(), preflight_passed ? "PASS" : "FAIL",
-        preflight_passed ? "preflight_only" : "preflight_rejected");
-    if (!preflight_passed && failure_reason != nullptr) {
-        std::fprintf(stderr, " profile_reason=%s", failure_reason);
-    }
-    std::fputc('\n', stderr);
-    std::fflush(stderr);
-}
-
-static const char * ggml_backend_xdna_q4_control_conflicting_env(bool allow_host_preflight_gate) {
-    static const char * const names[] = {
-        "GGML_XDNA_BH1_REPLAY_F32", "GGML_XDNA_BH1_REPLAY_NATIVE_Q4",
-        "GGML_XDNA_BH1_REPLAY_Q4_TRANSPORT", "GGML_XDNA_BH1_REPLAY_Q8",
-        "GGML_XDNA_CAPTURE_EXACT_HISTORY", "GGML_XDNA_CAPTURE_M9216_PAYLOAD",
-        "GGML_XDNA_CAPTURE_HISTORY_DIR", "GGML_XDNA_BQ1_STAGE",
-        "GGML_XDNA_DIAG_RECREATE_M9216_BUNDLE_BEFORE_9",
-        "GGML_XDNA_CAUSAL_PAYLOAD_CAPTURE_BEGIN", "GGML_XDNA_CAUSAL_PAYLOAD_CAPTURE_DIR",
-        "GGML_XDNA_CAUSAL_PAYLOAD_CAPTURE_END", "GGML_XDNA_BACKEND_PARAMS",
-        "GGML_XDNA_DIAG_RECREATE_M9216_KERNEL_BEFORE_9",
-        "GGML_XDNA_DIAG_TIMED_WAIT", "GGML_XDNA_W2IN_BLOCK_PROBE",
-        "GGML_XDNA_FORCE_SPLIT_SYNC", "GGML_XDNA_STOP_AFTER_RUNTIME_SPLIT",
-        "GGML_XDNA_DIAG_STOP_AFTER_XRT_MODULE_PREFLIGHT",
-        "GGML_XDNA_DIAG_A7H2_HOST_PREFLIGHT_ONLY",
-        "GGML_XDNA_BO_FORENSICS", "GGML_XDNA_INSTANCE_TRACE",
-        "GGML_XDNA_RUNTIME_BATCH_TRACE", "GGML_XDNA_RUN_STATE_TRACE",
-        "GGML_XDNA_SCHED_PROVENANCE_TRACE", "GGML_XDNA_SPLIT_ORDER_TRACE",
-        "GGML_CPU_OP_PROFILE",
-        "GGML_SCHED_DEBUG", "GGML_SCHED_DEBUG_REALLOC",
-    };
-    for (const char * name : names) {
-        const char * value = std::getenv(name);
-        if (value == nullptr) continue;
-        if (std::strcmp(name, "GGML_XDNA_BACKEND_PARAMS") == 0 &&
-            std::getenv("GGML_XDNA_DIAG_Q4_ORD7_AT_ORD8") != nullptr &&
-            std::strcmp(std::getenv("GGML_XDNA_DIAG_Q4_ORD7_AT_ORD8"), "1") == 0) {
-            const char * runtime_xclbin = std::getenv("GGML_XDNA_Q4K_RUNTIME_XCLBIN");
-            if (runtime_xclbin != nullptr) {
-                const std::string expected_params = std::string("profile=q4k_q8k_k2560;") + runtime_xclbin;
-                if (std::strcmp(value, expected_params.c_str()) == 0) continue;
-            }
-        }
-        if (allow_host_preflight_gate &&
-            std::strcmp(name, "GGML_XDNA_DIAG_A7H2_HOST_PREFLIGHT_ONLY") == 0 &&
-            std::strcmp(value, "1") == 0 &&
-            std::getenv("GGML_XDNA_DIAG_Q4_ORD7_AT_ORD8") != nullptr &&
-            std::strcmp(std::getenv("GGML_XDNA_DIAG_Q4_ORD7_AT_ORD8"), "1") == 0 &&
-            std::getenv("GGML_XDNA_DIAG_STOP_AFTER_XRT_MODULE_PREFLIGHT") == nullptr) continue;
-        return name;
-    }
-    return nullptr;
-}
-#endif
-
-static uint64_t ggml_backend_xdna_elapsed_ns(
-        const ggml_backend_xdna_backend_context * ctx,
-        std::chrono::steady_clock::time_point point = std::chrono::steady_clock::now()) {
-    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-        point - ctx->diagnostics_epoch).count());
-}
-
-static uint64_t ggml_backend_xdna_new_resource_generation(
-        ggml_backend_xdna_backend_context * ctx) {
-    return ++ctx->m9216_next_resource_generation;
-}
-
-static const char * ggml_backend_xdna_log_offline(
-        ggml_backend_xdna_backend_context * ctx, const char * marker,
-        uint64_t ordinal, uint64_t correlation_id, uint64_t xrt_sequence,
-        const char * node_name, int node_index) noexcept {
-    try {
-        const bool offline = ctx->device_context->xrt_device->get_info<xrt::info::device::offline>();
-        std::fprintf(stderr,
-            "%s backend_id=%llu ordinal=%llu correlation_id=%llu xrt_seq=%llu node=%s node_index=%d value=%d\n",
-            marker, static_cast<unsigned long long>(ctx->backend_instance_id),
-            static_cast<unsigned long long>(ordinal), static_cast<unsigned long long>(correlation_id),
-            static_cast<unsigned long long>(xrt_sequence), node_name, node_index, offline ? 1 : 0);
-        return offline ? "1" : "0";
-    } catch (const std::exception & e) {
-        std::fprintf(stderr,
-            "%s backend_id=%llu ordinal=%llu correlation_id=%llu xrt_seq=%llu node=%s node_index=%d value=query_error category=std_exception error=%s\n",
-            marker, static_cast<unsigned long long>(ctx->backend_instance_id),
-            static_cast<unsigned long long>(ordinal), static_cast<unsigned long long>(correlation_id),
-            static_cast<unsigned long long>(xrt_sequence), node_name, node_index, e.what());
-        return "query_error";
-    } catch (...) {
-        std::fprintf(stderr,
-            "%s backend_id=%llu ordinal=%llu correlation_id=%llu xrt_seq=%llu node=%s node_index=%d value=query_error category=unknown\n",
-            marker, static_cast<unsigned long long>(ctx->backend_instance_id),
-            static_cast<unsigned long long>(ordinal), static_cast<unsigned long long>(correlation_id),
-            static_cast<unsigned long long>(xrt_sequence), node_name, node_index);
-        return "query_error";
-    }
-
-}
-
-static void ggml_backend_xdna_log_correlation(
-        const ggml_backend_xdna_backend_context * ctx, uint64_t ordinal,
-        uint64_t correlation_id, uint64_t xrt_sequence, const char * node_name,
-        int node_index, ert_cmd_state pre_wait_state, ert_cmd_state returned_state,
-        uint64_t kernel_ns, uint64_t state_query_ns, uint64_t wait_ns,
-        uint64_t output_sync_ns, const char * output_sync,
-        const char * offline_pre, const char * offline_post,
-        uint64_t persistent_q4_generation, const char * q4_sha, const char * q8_sha) {
-    std::fprintf(stderr,
-        "XDNA_TRACE_CORRELATION backend_id=%llu ordinal=%llu correlation_id=%llu xrt_seq=%llu node=%s node_index=%d M=9216 K=2560 RHS=1 kernel_ns=%llu state_query_ns=%llu wait_ns=%llu output_sync_ns=%llu pre_wait_state=%d:%s returned_state=%d:%s hw_context_gen=%llu kernel_gen=%llu instruction_bo_gen=%llu shared_q4_bo_gen=%llu q8_bo_gen=%llu output_bo_gen=%llu persistent_q4_bo_gen=%llu q4_transport_sha256=%s q8_sha256=%s offline_pre=%s offline_post=%s output_sync=%s\n",
-        static_cast<unsigned long long>(ctx->backend_instance_id),
-        static_cast<unsigned long long>(ordinal), static_cast<unsigned long long>(correlation_id),
-        static_cast<unsigned long long>(xrt_sequence), node_name, node_index,
-        static_cast<unsigned long long>(kernel_ns), static_cast<unsigned long long>(state_query_ns),
-        static_cast<unsigned long long>(wait_ns), static_cast<unsigned long long>(output_sync_ns),
-        static_cast<int>(pre_wait_state), ggml_backend_xdna_ert_cmd_state_name(pre_wait_state),
-        static_cast<int>(returned_state), ggml_backend_xdna_ert_cmd_state_name(returned_state),
-        static_cast<unsigned long long>(ctx->m9216_hw_context_generation),
-        static_cast<unsigned long long>(ctx->m9216_kernel_generation),
-        static_cast<unsigned long long>(ctx->m9216_instruction_bo_generation),
-        static_cast<unsigned long long>(ctx->m9216_shared_q4_bo_generation),
-        static_cast<unsigned long long>(ctx->m9216_q8_bo_generation),
-        static_cast<unsigned long long>(ctx->m9216_output_bo_generation),
-        static_cast<unsigned long long>(persistent_q4_generation), q4_sha, q8_sha,
-        offline_pre, offline_post, output_sync);
-}
-
-static ggml_xdna_causal_capture::tensor_identity ggml_backend_xdna_causal_tensor_identity(const struct ggml_tensor * tensor) {
-    ggml_xdna_causal_capture::tensor_identity identity;
-    if (tensor == nullptr) return identity;
-    identity.name = ggml_get_name(tensor);
-    identity.tensor = tensor;
-    identity.data = tensor->data;
-    for (size_t i = 0; i < 4; ++i) { identity.ne[i] = tensor->ne[i]; identity.nb[i] = tensor->nb[i]; }
-    return identity;
-}
-
-static ggml_xdna_causal_capture::submission_metadata ggml_backend_xdna_causal_metadata(
-        const struct ggml_tensor * node, int graph_node_index, size_t m, int64_t k,
-        std::optional<uint64_t> correlation_id, std::optional<uint64_t> ordinal) {
-    ggml_xdna_causal_capture::submission_metadata metadata;
-    metadata.shape_m = m;
-    metadata.shape_k = k;
-    metadata.op = node == nullptr ? "" : ggml_op_name(node->op);
-    metadata.graph_node_index = graph_node_index;
-    metadata.node_name = node == nullptr ? "" : ggml_get_name(node);
-    metadata.node = node;
-    metadata.src0 = ggml_backend_xdna_causal_tensor_identity(node == nullptr ? nullptr : node->src[0]);
-    metadata.src1 = ggml_backend_xdna_causal_tensor_identity(node == nullptr ? nullptr : node->src[1]);
-    metadata.dst = ggml_backend_xdna_causal_tensor_identity(node);
-    metadata.correlation_id = correlation_id;
-    metadata.m9216_ordinal = ordinal;
-    return metadata;
-}
-
-static std::string ggml_backend_xdna_m9216_name_hex(
-        const char * name, size_t capacity) {
-    static constexpr char digits[] = "0123456789abcdef";
-    std::string encoded;
-    if (name == nullptr) return "-";
-    for (size_t i = 0; i < capacity && name[i] != '\0'; ++i) {
-        const unsigned char c = static_cast<unsigned char>(name[i]);
-        encoded.push_back(digits[c >> 4]);
-        encoded.push_back(digits[c & 0x0f]);
-    }
-    return encoded.empty() ? "-" : encoded;
-}
-
-static void ggml_backend_xdna_m9216_correlation_event(
-        uint64_t id, const char * event, uint64_t ordinal, int node_index) {
-    std::fprintf(stderr,
-        "XDNA_CORR id=%llu event=%s ordinal=%llu node_index=%d m=9216 run_state=%s\n",
-        static_cast<unsigned long long>(id), event,
-        static_cast<unsigned long long>(ordinal), node_index, event);
-}
-static void ggml_backend_xdna_m9216_correlation_prepared(
-        uint64_t id, uint64_t ordinal, int node_index,
-        const struct ggml_tensor * node,
-        const char * q4_native_sha, const char * q8_sha, const char * instruction_sha,
-        const void * q4_native_ptr, const void * activation_f32_ptr, const void * q8_host_ptr,
-        const void * kernel, const void * hw_context,
-        const void * bo_instr, const void * bo_q4, const void * bo_q8, const void * bo_out) {
-    const struct ggml_tensor * src0 = node->src[0];
-    const struct ggml_tensor * src1 = node->src[1];
-    const std::string node_name = ggml_backend_xdna_m9216_name_hex(node->name, sizeof(node->name));
-    const std::string src0_name = ggml_backend_xdna_m9216_name_hex(src0->name, sizeof(src0->name));
-    const std::string src1_name = ggml_backend_xdna_m9216_name_hex(src1->name, sizeof(src1->name));
-    std::fprintf(stderr,
-        "XDNA_CORR id=%llu event=SUBMISSION_PREPARED ordinal=%llu node_index=%d m=9216 op=%s node_name_hex=%s node_ptr=%p src0_name_hex=%s src0_tensor=%p src0_data=%p src0_ne=%lld,%lld,%lld,%lld src0_nb=%zu,%zu,%zu,%zu src1_name_hex=%s src1_tensor=%p src1_data=%p src1_ne=%lld,%lld,%lld,%lld src1_nb=%zu,%zu,%zu,%zu dst_tensor=%p dst_data=%p dst_ne=%lld,%lld,%lld,%lld dst_nb=%zu,%zu,%zu,%zu q4_native_ptr=%p activation_f32_ptr=%p q8_host_ptr=%p q4_native_sha256=%s q4_transport_sha256=NOT_USED q8_sha256=%s instruction_sha256=%s kernel=%p hw_context=%p bo_instr=%p bo_q4=%p bo_q8=%p bo_out=%p identity_scope=PROCESS_LOCAL_IDENTITY_ONLY run_state=SUBMISSION_PREPARED\n",
-        static_cast<unsigned long long>(id), static_cast<unsigned long long>(ordinal), node_index,
-        ggml_op_name(node->op), node_name.c_str(), static_cast<void *>(const_cast<ggml_tensor *>(node)),
-        src0_name.c_str(), static_cast<void *>(const_cast<ggml_tensor *>(src0)), src0->data,
-        static_cast<long long>(src0->ne[0]), static_cast<long long>(src0->ne[1]), static_cast<long long>(src0->ne[2]), static_cast<long long>(src0->ne[3]),
-        src0->nb[0], src0->nb[1], src0->nb[2], src0->nb[3],
-        src1_name.c_str(), static_cast<void *>(const_cast<ggml_tensor *>(src1)), src1->data,
-        static_cast<long long>(src1->ne[0]), static_cast<long long>(src1->ne[1]), static_cast<long long>(src1->ne[2]), static_cast<long long>(src1->ne[3]),
-        src1->nb[0], src1->nb[1], src1->nb[2], src1->nb[3],
-        static_cast<void *>(const_cast<ggml_tensor *>(node)), node->data,
-        static_cast<long long>(node->ne[0]), static_cast<long long>(node->ne[1]), static_cast<long long>(node->ne[2]), static_cast<long long>(node->ne[3]),
-        node->nb[0], node->nb[1], node->nb[2], node->nb[3],
-        q4_native_ptr, activation_f32_ptr, q8_host_ptr,
-        q4_native_sha, q8_sha, instruction_sha,
-        const_cast<void *>(kernel), const_cast<void *>(hw_context), const_cast<void *>(bo_instr),
-        const_cast<void *>(bo_q4), const_cast<void *>(bo_q8), const_cast<void *>(bo_out));
-}
-
-
-#endif
+static enum ggml_status ggml_backend_xdna_graph_compute_single_node(
+        ggml_backend_t backend, struct ggml_tensor * node);
 
 static enum ggml_status ggml_backend_xdna_graph_compute_single_node(
         ggml_backend_t backend,
@@ -2641,14 +1788,10 @@ static enum ggml_status ggml_backend_xdna_graph_compute_single_node(
 #if defined(GGML_XDNA_RUNTIME_TRACE)
         , const ggml_backend_xdna_runtime_trace_node * runtime_trace_node
 #endif
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-        , int graph_node_index
-#endif
 ) {
     if (backend == nullptr) {
         return GGML_STATUS_FAILED;
     }
-
     if (node == nullptr ||
         node->op != GGML_OP_MUL_MAT ||
         node->src[0] == nullptr ||
@@ -2661,6 +1804,36 @@ static enum ggml_status ggml_backend_xdna_graph_compute_single_node(
 
     const struct ggml_tensor * src0 = node->src[0];
     const struct ggml_tensor * src1 = node->src[1];
+
+    // Our kernel first: Q8_0 x Q8_G64 at M=9216, K=2560, the shape of blk.32's
+    // gate and up. Placed before the Q4_K path because the two are told apart by the
+    // weight type alone, and the Q4_K branch would otherwise never see a Q8_0 tensor.
+    auto * q8_ctx = static_cast<ggml_backend_xdna_backend_context *>(backend->context);
+    if (src0->type == GGML_TYPE_Q8_0 && q8_ctx != nullptr && q8_ctx->q8_gate_up.available &&
+        src0->ne[0] == 2560 && src0->ne[1] == 9216 &&
+        src1->ne[0] == 2560 && src1->ne[1] == 1 && node->type == GGML_TYPE_F32) {
+        constexpr int64_t rows = 9216;
+        constexpr size_t row_bytes = 2880;          // 10 superblocks x (32 + 256)
+        constexpr size_t act_bytes = 3040;          // Q8_G64, K=2560
+        std::vector<uint8_t> packed(static_cast<size_t>(rows) * row_bytes);
+        const auto * src = static_cast<const uint8_t *>(src0->data);
+        for (int64_t r = 0; r < rows; ++r) {
+            ggml_xdna::pack_q8_0_row(src + static_cast<size_t>(r) * 2720,
+                                     packed.data() + static_cast<size_t>(r) * row_bytes, 80);
+        }
+        std::vector<uint8_t> act(act_bytes);
+        ggml_xdna::quantize_row_q8_g64(static_cast<const float *>(src1->data),
+                                       act.data(), 2560);
+        std::vector<float> out(static_cast<size_t>(rows));
+        if (!ggml_backend_xdna_run_q8_role(q8_ctx, q8_ctx->q8_gate_up,
+                                          packed.data(), packed.size(),
+                                          act.data(), act.size(),
+                                          out.data(), out.size())) {
+            return GGML_STATUS_FAILED;
+        }
+        std::memcpy(node->data, out.data(), out.size() * sizeof(float));
+        return GGML_STATUS_SUCCESS;
+    }
 
     // Controlled Q4_K graph path.
     //
@@ -2686,6 +1859,41 @@ static enum ggml_status ggml_backend_xdna_graph_compute_single_node(
         }
 
         const int64_t m = src0->ne[1];
+
+        // Prefill: N activation columns against the same weights. The kernel is a
+        // single-vector kernel, so each column is one dispatch of the already validated N=1
+        // path. Opt-in because it may well be slower than one batched CPU fallback.
+        if (src1->ne[1] > 1 && std::getenv("GGML_XDNA_NPU_PREFILL") != nullptr &&
+            node->ne[1] == src1->ne[1] && node->type == GGML_TYPE_F32 &&
+            src1->nb[1] == k * sizeof(float) && node->nb[1] == m * sizeof(float)) {
+            int64_t col_failed = -1;
+            for (int64_t col = 0; col < src1->ne[1]; ++col) {
+                ggml_tensor s1 = *src1;
+                s1.ne[1] = 1;
+                s1.data = static_cast<uint8_t *>(src1->data) + col * src1->nb[1];
+                ggml_tensor out = *node;
+                out.ne[1] = 1;
+                out.data = static_cast<uint8_t *>(node->data) + col * node->nb[1];
+                out.src[0] = const_cast<ggml_tensor *>(src0);
+                out.src[1] = &s1;
+                if (ggml_backend_xdna_graph_compute_single_node(backend, &out) != GGML_STATUS_SUCCESS) {
+                    col_failed = col;
+                    break;
+                }
+                if (col == src1->ne[1] - 1) {
+                    ggml_backend_xdna_spotcheck_q4k(
+                        static_cast<ggml_backend_xdna_backend_context *>(backend->context),
+                        src0, &s1, &out, m, k, true);
+                }
+            }
+            if (col_failed >= 0) {
+                std::fprintf(stderr, "ggml_xdna: NPU prefill failed at column %lld of %lld\n",
+                             static_cast<long long>(col_failed),
+                             static_cast<long long>(src1->ne[1]));
+                return GGML_STATUS_FAILED;
+            }
+            return GGML_STATUS_SUCCESS;
+        }
 
         if (src0->ne[0] != k ||
             m <= 0 ||
@@ -2767,9 +1975,6 @@ static enum ggml_status ggml_backend_xdna_graph_compute_single_node(
             !ggml_backend_xdna_load_instructions(ctx)) {
             return GGML_STATUS_FAILED;
         }
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-        if (!ggml_backend_xdna_diagnostic_capture_can_submit(ctx)) return GGML_STATUS_FAILED;
-#endif
 
         const auto * q4_rows =
             static_cast<const uint8_t *>(
@@ -2783,21 +1988,10 @@ static enum ggml_status ggml_backend_xdna_graph_compute_single_node(
             static_cast<float *>(
                 node->data);
 
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-        std::fprintf(
-            stderr,
-            "ggml_xdna: controlled Q4_K K=2560 MUL_MAT graph accepted for M=%lld\n",
-            static_cast<long long>(m));
-#endif
 
         GGML_XDNA_DIAG_ONLY(++ctx->accepted_q4_nodes;)
         if (m == 9216 &&
             ctx->q4_m9216_available) {
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-            uint64_t causal_sequence_id = 0;
-            bool causal_selected = false;
-            if (!ggml_backend_xdna_causal_capture_reserve(&causal_sequence_id, &causal_selected)) return GGML_STATUS_FAILED;
-#endif
             if (!ggml_backend_xdna_run_q4k_q8k_k2560_m9216(
                     backend,
                     q4_rows,
@@ -2806,9 +2000,6 @@ static enum ggml_status ggml_backend_xdna_graph_compute_single_node(
                     static_cast<size_t>(k),
                     result,
                     expected_dst_bytes
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-                    , node, graph_node_index, causal_sequence_id, causal_selected
-#endif
 #if defined(GGML_XDNA_RUNTIME_TRACE)
                     , runtime_trace_node
 #endif
@@ -2817,47 +2008,29 @@ static enum ggml_status ggml_backend_xdna_graph_compute_single_node(
                 return GGML_STATUS_FAILED;
             }
 
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-            std::fprintf(
-                stderr,
-                "ggml_xdna: controlled Q4_K K=2560 MUL_MAT executed via M=9216 multi-row fast path\n");
-#endif
+
+            // One spot check per process: rows 0, 1, 4 and 9215 cover the first row, the
+            // intra-4 packing boundary, the next group of four and the last row of the matrix.
+            // A wrong stride constant shows up here; row 0 alone would not.
+            ggml_backend_xdna_spotcheck_q4k(ctx, src0, src1, node, m, k);
 
             GGML_XDNA_DIAG_ONLY(++ctx->batched_m9216;)
             return GGML_STATUS_SUCCESS;
         }
         if ((m == 1024 && ctx->q4_m1024.available) || (m == 4096 && ctx->q4_m4096.available) || (m == 8192 && ctx->q4_m8192.available)) {
             auto & state = m == 1024 ? ctx->q4_m1024 : (m == 4096 ? ctx->q4_m4096 : ctx->q4_m8192);
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-            uint64_t causal_sequence_id = 0;
-            bool causal_selected = false;
-            if (m == 4096 && !ggml_backend_xdna_causal_capture_reserve(&causal_sequence_id, &causal_selected)) return GGML_STATUS_FAILED;
-#endif
             if (!ggml_backend_xdna_run_batched_shape(ctx, state, q4_rows, expected_q4_bytes, activations, static_cast<size_t>(k), result, expected_dst_bytes, ggml_get_name(node), k, src1->ne[1]
 #if defined(GGML_XDNA_RUNTIME_TRACE)
                     , runtime_trace_node
 #endif
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-                    , node, graph_node_index, causal_sequence_id, causal_selected
-#endif
                     )) return GGML_STATUS_FAILED;
+            ggml_backend_xdna_spotcheck_q4k(ctx, src0, src1, node, m, k);
             GGML_XDNA_DIAG_ONLY(if (m == 1024) ++ctx->batched_m1024; else if (m == 4096) ++ctx->batched_m4096; else ++ctx->batched_m8192;)
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-            std::fprintf(stderr, "ggml_xdna: controlled Q4_K K=2560 MUL_MAT executed via M=%lld batched fast path\n", static_cast<long long>(m));
-#endif
             return GGML_STATUS_SUCCESS;
         }
 
 
         // Fallback primitive: one K=2560 dot product per launch.
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-        if (ggml_backend_xdna_diagnostic_capture_enabled(ctx)) {
-            const uint64_t id = ggml_backend_xdna_diagnostic_capture_reserve(ctx);
-            if (id == 0) return GGML_STATUS_FAILED;
-            ggml_backend_xdna_diagnostic_capture_fail(ctx, id, "prepare", "unsupported_shape", "capture refuses uncaptured fallback submissions");
-            return GGML_STATUS_FAILED;
-        }
-#endif
         GGML_XDNA_DIAG_ONLY(++ctx->fallback_rows;)
         // Quantize/upload the shared activation on the first row, then
         // reuse the persistent Q8_K BO for all remaining rows.
@@ -2889,12 +2062,6 @@ static enum ggml_status ggml_backend_xdna_graph_compute_single_node(
             }
         }
 
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-        std::fprintf(
-            stderr,
-            "ggml_xdna: controlled Q4_K K=2560 MUL_MAT executed on XDNA for M=%lld\n",
-            static_cast<long long>(m));
-#endif
 
         return GGML_STATUS_SUCCESS;
     }
@@ -2946,11 +2113,6 @@ static enum ggml_status ggml_backend_xdna_graph_compute_single_node(
         return GGML_STATUS_FAILED;
     }
 
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-    std::fprintf(
-        stderr,
-        "ggml_xdna: controlled 256x256 I16 MUL_MAT graph accepted\n");
-#endif
 
     auto * ctx =
         static_cast<ggml_backend_xdna_backend_context *>(backend->context);
@@ -3006,11 +2168,6 @@ static enum ggml_status ggml_backend_xdna_graph_compute_single_node(
     }
 
 
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-    std::fprintf(
-        stderr,
-        "ggml_xdna: controlled 256x256 I16 MUL_MAT executed on XDNA\n");
-#endif
 
     return GGML_STATUS_SUCCESS;
 }
@@ -3061,15 +2218,14 @@ static enum ggml_status ggml_backend_xdna_graph_compute(
         return GGML_STATUS_FAILED;
     }
     auto * ctx = static_cast<ggml_backend_xdna_backend_context *>(backend->context);
+    if (ctx != nullptr && ctx->task369_offline_scheduler_preflight) {
+        std::fprintf(stderr, "TASK369_OFFLINE_PREFLIGHT_COMPUTE_BLOCKED xrt_open_attempts=0 npu_submissions=0\n");
+        return GGML_STATUS_FAILED;
+    }
 
     const int n_nodes =
         ggml_graph_n_nodes(cgraph);
 
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-    if (std::getenv("GGML_XDNA_ELIGIBILITY_TRACE") != nullptr) {
-        std::fprintf(stderr, "ggml_xdna: graph_compute n_nodes=%d\n", n_nodes);
-    }
-#endif
     if (n_nodes == 0) {
         return GGML_STATUS_SUCCESS;
     }
@@ -3090,6 +2246,7 @@ static enum ggml_status ggml_backend_xdna_graph_compute(
     const ggml_backend_sched_trace_context * scheduler_context_ptr = scheduler_context_valid ? &scheduler_context : nullptr;
 #endif
     int compute_nodes = 0;
+    unsigned long long xdna_cpu_fallbacks = 0;
     int view_nodes = 0;
 
     for (int i = 0; i < n_nodes; ++i) {
@@ -3119,7 +2276,7 @@ static enum ggml_status ggml_backend_xdna_graph_compute(
                 const int fused = ggml_backend_xdna_run_gate_up_pair(
                     static_cast<ggml_backend_xdna_backend_context *>(backend->context), node, mate);
                 if (fused < 0) {
-                    std::fprintf(stderr, "ggml_xdna: Gate/Up pair dispatch failed after submission; no individual replay\n");
+                    std::fprintf(stderr, "ggml_xdna: Gate/Up pair dispatch failed; no individual replay\n");
                     return GGML_STATUS_FAILED;
                 }
                 if (fused > 0) {
@@ -3161,22 +2318,106 @@ static enum ggml_status ggml_backend_xdna_graph_compute(
         }
 #endif
 
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-        if (std::getenv("GGML_XDNA_SPLIT_ORDER_TRACE") != nullptr) {
-            std::fprintf(stderr, "XDNA_BACKEND_TRACE XDNA node name=%s src0=%s src0_ptr=%p src1=%s src1_ptr=%p dst_ptr=%p\n", node->name, node->src[0] ? node->src[0]->name : "", node->src[0] ? node->src[0]->data : nullptr, node->src[1] ? node->src[1]->name : "", node->src[1] ? node->src[1]->data : nullptr, node->data);
+        // Anything that is not a matmul our kernel owns runs in place on the mapped BO through the
+        // CPU delegate: nothing to copy, nothing to synchronise. A matmul of a type we have no
+        // kernel for is delegated too, because the single-node path would return SUCCESS without
+        // computing it and the numbers would be silently wrong.
+        const bool npu_matmul = node->op == GGML_OP_MUL_MAT && node->src[0] != nullptr &&
+            (node->src[0]->type == GGML_TYPE_Q8_0 || node->src[0]->type == GGML_TYPE_Q4_K);
+        if (ggml_backend_xdna_bo_buft_enabled() && ctx->device_context != nullptr &&
+            ctx->device_context->cpu_internal && !npu_matmul) {
+            ggml_tensor * single_node = node;
+            ggml_cgraph one = {};
+            one.size = 1;
+            one.n_nodes = 1;
+            one.nodes = &single_node;   // nodes is a pointer, not an array
+            const enum ggml_status st = ctx->device_context->cpu_internal->iface.graph_compute(
+                ctx->device_context->cpu_internal.get(), &one);
+            if (st != GGML_STATUS_SUCCESS) {
+                std::fprintf(stderr, "ggml_xdna: cpu delegate failed on node %d (op=%d)\n",
+                             i, static_cast<int>(node->op));
+                return st;
+            }
+            ++compute_nodes;
+            continue;
         }
-#endif
-        const enum ggml_status status =
+
+        enum ggml_status status =
             ggml_backend_xdna_graph_compute_single_node(
                 backend,
                 node
 #if defined(GGML_XDNA_RUNTIME_TRACE)
 , trace_node_ptr
 #endif
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-, i
-#endif
                 );
+
+        // The kernel refused this node (a shape or a type it has no kernel for). Recover on the
+        // CPU delegate, in place on the same mapped BO, instead of failing the whole ubatch.
+        if (std::getenv("GGML_XDNA_CENSUS") != nullptr && node->op == GGML_OP_MUL_MAT &&
+            node->src[0] != nullptr && node->src[1] != nullptr) {
+            static std::set<std::string> gc_seen;
+            char k2[320];
+            std::snprintf(k2, sizeof(k2),
+                          "arrived=%s type=%d K=%lld M=%lld N=%lld buf=%s",
+                          status == GGML_STATUS_SUCCESS ? "ran" : "refused",
+                          static_cast<int>(node->src[0]->type),
+                          static_cast<long long>(node->src[0]->ne[0]),
+                          static_cast<long long>(node->src[0]->ne[1]),
+                          static_cast<long long>(node->src[1]->ne[1]),
+                          node->src[0]->buffer != nullptr
+                              ? ggml_backend_buffer_name(node->src[0]->buffer) : "(none)");
+            if (gc_seen.insert(k2).second) {
+                std::fprintf(stderr, "XDNA_GC_CENSUS %s\n", k2);
+            }
+        }
+
+        if (node->op == GGML_OP_MUL_MAT && node->src[0] != nullptr && node->src[1] != nullptr) {
+            const bool ran = status == GGML_STATUS_SUCCESS;
+            ggml_backend_xdna_stats_record(node->src[0]->type, node->src[0]->ne[0],
+                                           node->src[0]->ne[1], ran);
+            // One probe per (shape, ran/refused): what differs, and whether the output is real.
+            if (node->src[0]->type == GGML_TYPE_Q4_K && node->src[0]->ne[0] == 2560 &&
+                node->src[0]->ne[1] == 9216) {
+                static std::set<std::string> probed;
+                char pk[160];
+                std::snprintf(pk, sizeof(pk), "%s N=%lld t1=%d c1=%d ne3=%lld",
+                              ran ? "ran" : "refused",
+                              static_cast<long long>(node->src[1]->ne[1]),
+                              static_cast<int>(node->src[1]->type),
+                              ggml_is_contiguous(node->src[1]) ? 1 : 0,
+                              static_cast<long long>(node->src[1]->ne[3]));
+                if (probed.insert(pk).second) {
+                    const float * out = ran && node->data != nullptr
+                                            ? static_cast<const float *>(node->data) : nullptr;
+                    std::fprintf(stderr,
+                                 "XDNA_PROBE %s out0=%g out1=%g out2=%g out3=%g src1ne0=%lld\n",
+                                 pk, out ? out[0] : 0.0f, out ? out[1] : 0.0f,
+                                 out ? out[2] : 0.0f, out ? out[3] : 0.0f,
+                                 static_cast<long long>(node->src[1]->ne[0]));
+                }
+            }
+        }
+
+        // Validation mode: a matmul the kernel is supposed to run must fail the ubatch rather
+        // than be rescued. Otherwise a run where the NPU computed nothing is indistinguishable
+        // from a correct one.
+        const bool require_npu = std::getenv("GGML_XDNA_REQUIRE_NPU") != nullptr;
+        if (status != GGML_STATUS_SUCCESS && ggml_backend_xdna_bo_buft_enabled() &&
+            ctx->device_context != nullptr && ctx->device_context->cpu_internal &&
+            !(require_npu && npu_matmul)) {
+            ggml_tensor * fb_node = node;
+            ggml_cgraph fb = {};
+            fb.size = 1;
+            fb.n_nodes = 1;
+            fb.nodes = &fb_node;
+            status = ctx->device_context->cpu_internal->iface.graph_compute(
+                ctx->device_context->cpu_internal.get(), &fb);
+            ++xdna_cpu_fallbacks;
+            if (status == GGML_STATUS_SUCCESS) {
+                ++compute_nodes;
+                continue;
+            }
+        }
 
         if (status != GGML_STATUS_SUCCESS) {
             std::fprintf(
@@ -3191,24 +2432,17 @@ static enum ggml_status ggml_backend_xdna_graph_compute(
         ++compute_nodes;
     }
 
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-    std::fprintf(
-        stderr,
-        "ggml_xdna: graph dispatch complete: "
-        "%d compute node(s), %d view node(s) skipped\n",
-        compute_nodes,
-        view_nodes);
-#endif
     const char * fusion_env = std::getenv("GGML_XDNA_GATE_UP_FUSION");
+    if (xdna_cpu_fallbacks > 0) {
+        std::fprintf(stderr, "ggml_xdna: %llu node(s) fell back to the CPU delegate\n",
+                     static_cast<unsigned long long>(xdna_cpu_fallbacks));
+    }
+
     if (fusion_env != nullptr && std::strcmp(fusion_env, "1") == 0) {
         std::fprintf(stderr, "ggml_xdna: Gate/Up fusion ledger pairs=%llu submissions=%llu total_xrt_submissions=%llu ggml_compute_nodes=%d\n",
             static_cast<unsigned long long>(ctx->gate_up_pairs_fused),
             static_cast<unsigned long long>(ctx->gate_up_submissions),
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-            static_cast<unsigned long long>(ctx->xrt_runs),
-#else
             static_cast<unsigned long long>(ctx->gate_up_submissions),
-#endif
             compute_nodes);
     }
 
@@ -3523,57 +2757,65 @@ static int ggml_backend_xdna_run_gate_up_pair(
     constexpr size_t q8_bytes = 10 * sizeof(block_q8_K), out_one = rows * sizeof(float);
     constexpr size_t inst_bytes = 378228;
     constexpr uint32_t opcode = 3;
-    constexpr const char * xclbin_sha = "6c8d80d654a981afeea2457d0974086c92b423c1b58a612dc506b62af3f15766";
+    const bool bf16_selected = ctx != nullptr && ctx->gate_up_selected_variant == ggml_xdna::gate_up_variant::bf16;
+    const char * xclbin_sha = bf16_selected ? ctx->gate_up_bf16_xclbin_sha256.c_str() :
+        "6c8d80d654a981afeea2457d0974086c92b423c1b58a612dc506b62af3f15766";
     constexpr const char * inst_sha = "0eb1a652b48c4951a30804e975a0788081402b965db828a874969bbfd159705c";
+    xrt::kernel * selected_kernel = ctx == nullptr ? nullptr : (bf16_selected ? ctx->gate_up_bf16_kernel.get() : ctx->q4_m9216_kernel.get());
+
+    xrt::hw_context * selected_hw_context = ctx == nullptr ? nullptr : (bf16_selected ? ctx->gate_up_bf16_hw_context.get() : ctx->q4_m9216_hw_context.get());
     if (!ctx || !gate || !up || !ctx->device_context || !ctx->device_context->xrt_device ||
-        !ctx->q4_m9216_available || !ctx->q4_m9216_kernel ||
-        ctx->q4_artifact_profile != ggml_xdna::q4_artifact_profile::prefetch_r2_gate_up) return false;
+        !ctx->q4_m9216_available || !ctx->q4_m9216_kernel || selected_kernel == nullptr ||
+        selected_hw_context == nullptr ||
+        ctx->q4_artifact_profile != ggml_xdna::q4_artifact_profile::prefetch_r2_gate_up) return bf16_selected ? -1 : 0;
     const char * inst_env = std::getenv("GGML_XDNA_GATE_UP_INSTS");
-    if (!inst_env || !*inst_env) return false;
-    if (ctx->gate_up_runtime_attempted && !ctx->gate_up_runtime_initialized) return 0;
+    if (!inst_env || !*inst_env) return bf16_selected ? -1 : 0;
+    if (ctx->gate_up_runtime_attempted && !ctx->gate_up_runtime_initialized) return bf16_selected ? -1 : 0;
     if (!ctx->gate_up_runtime_initialized) ctx->gate_up_runtime_attempted = true;
     bool submitted = false;
     try {
         if (!ctx->gate_up_runtime_initialized) {
             unsigned char digest[GGML_XDNA_SHA256_DIGEST_SIZE];
             char hex[GGML_XDNA_SHA256_DIGEST_SIZE * 2 + 1];
-            if (!ggml_backend_xdna_hash_file_sha256(inst_env, digest)) return false;
+            if (!ggml_backend_xdna_hash_file_sha256(inst_env, digest)) return bf16_selected ? -1 : 0;
             ggml_backend_xdna_format_sha256(digest, hex);
-            if (std::strcmp(hex, inst_sha) != 0) return false;
+            if (std::strcmp(hex, inst_sha) != 0) return bf16_selected ? -1 : 0;
             std::ifstream file(inst_env, std::ios::binary | std::ios::ate);
-            if (!file || file.tellg() != static_cast<std::streamsize>(inst_bytes)) return false;
+            if (!file || file.tellg() != static_cast<std::streamsize>(inst_bytes)) return bf16_selected ? -1 : 0;
             ctx->gate_up_instructions.resize(inst_bytes / sizeof(uint32_t));
             file.seekg(0);
-            if (!file.read(reinterpret_cast<char *>(ctx->gate_up_instructions.data()), inst_bytes)) return false;
-            auto & device = *ctx->device_context->xrt_device;
-            ctx->gate_up_group_instr = ctx->q4_m9216_kernel->group_id(1);
-            ctx->gate_up_group_q4 = ctx->q4_m9216_kernel->group_id(3);
-            ctx->gate_up_group_q8 = ctx->q4_m9216_kernel->group_id(4);
-            ctx->gate_up_group_out = ctx->q4_m9216_kernel->group_id(5);
-            ctx->gate_up_bo_instr = std::make_unique<xrt::bo>(device, inst_bytes, XCL_BO_FLAGS_CACHEABLE, ctx->gate_up_group_instr);
-            ctx->gate_up_bo_q8 = std::make_unique<xrt::bo>(device, q8_bytes, XRT_BO_FLAGS_HOST_ONLY, ctx->gate_up_group_q8);
-            ctx->gate_up_bo_out = std::make_unique<xrt::bo>(device, 2 * out_one, XRT_BO_FLAGS_HOST_ONLY, ctx->gate_up_group_out);
+            if (!file.read(reinterpret_cast<char *>(ctx->gate_up_instructions.data()), inst_bytes)) return bf16_selected ? -1 : 0;
+            ctx->gate_up_group_instr = selected_kernel->group_id(1);
+            ctx->gate_up_group_q4 = selected_kernel->group_id(3);
+            ctx->gate_up_group_q8 = selected_kernel->group_id(4);
+            ctx->gate_up_group_out = selected_kernel->group_id(5);
+            ctx->gate_up_bo_instr = std::make_unique<xrt::bo>(*selected_hw_context, inst_bytes, xrt::bo::flags::cacheable, ctx->gate_up_group_instr);
+            ctx->gate_up_bo_q8 = std::make_unique<xrt::bo>(*selected_hw_context, q8_bytes, xrt::bo::flags::host_only, ctx->gate_up_group_q8);
+            ctx->gate_up_bo_out = std::make_unique<xrt::bo>(*selected_hw_context, 2 * out_one, xrt::bo::flags::host_only, ctx->gate_up_group_out);
             std::memcpy(ctx->gate_up_bo_instr->map<void *>(), ctx->gate_up_instructions.data(), inst_bytes);
             ctx->gate_up_buf_q8 = ctx->gate_up_bo_q8->map<void *>();
             ctx->gate_up_buf_out = ctx->gate_up_bo_out->map<float *>();
             ggml_backend_xdna_sync_host_written_bo(*ctx->gate_up_bo_instr, "unified Gate/Up instruction BO");
             ctx->gate_up_runtime_initialized = true;
-            std::fprintf(stderr, "ggml_xdna: Gate/Up unified runtime ready xclbin_sha256=%s instruction_sha256=%s groups=%u,%u,%u,%u\n", xclbin_sha, inst_sha, ctx->gate_up_group_instr, ctx->gate_up_group_q4, ctx->gate_up_group_q8, ctx->gate_up_group_out);
+            std::fprintf(stderr, "XDNA_GATE_UP_RUNTIME_READY variant=%s xclbin_path=%s xclbin_sha256=%s instruction_sha256=%s groups=%u,%u,%u,%u\n",
+                ggml_xdna::gate_up_variant_name(ctx->gate_up_selected_variant),
+                bf16_selected ? ctx->gate_up_bf16_xclbin_path.c_str() : ctx->q4_m9216_xclbin_path.c_str(),
+                xclbin_sha, inst_sha, ctx->gate_up_group_instr, ctx->gate_up_group_q4, ctx->gate_up_group_q8, ctx->gate_up_group_out);
         }
         const void * gate_rows = gate->src[0]->data;
         const void * up_rows = up->src[0]->data;
         auto it = ctx->gate_up_weight_bos.find(gate_rows);
         xrt::bo * q4bo = nullptr;
         if (it != ctx->gate_up_weight_bos.end()) {
-            if (it->second.up_rows != up_rows) return false;
+            if (it->second.up_rows != up_rows) return bf16_selected ? -1 : 0;
             q4bo = it->second.bo.get();
         } else {
             constexpr size_t cache_limit = 2ull * 1024 * 1024 * 1024;
-            if (ctx->gate_up_weight_bo_bytes + q4_both > cache_limit) return false;
-            auto bo = std::make_unique<xrt::bo>(*ctx->device_context->xrt_device, q4_both, XRT_BO_FLAGS_HOST_ONLY, ctx->gate_up_group_q4);
+            if (ctx->gate_up_weight_bo_bytes + q4_both > cache_limit) return bf16_selected ? -1 : 0;
+            auto bo = std::make_unique<xrt::bo>(*selected_hw_context, q4_both, xrt::bo::flags::host_only, ctx->gate_up_group_q4);
             auto * mapped = static_cast<uint8_t *>(bo->map<void *>());
             if (!ggml_backend_xdna_q4_cache_apply(ctx, ggml_backend_xdna_q4_shape::m9216, gate_rows, rows, mapped) ||
-                !ggml_backend_xdna_q4_cache_apply(ctx, ggml_backend_xdna_q4_shape::m9216, up_rows, rows, mapped + q4_one)) return false;
+                !ggml_backend_xdna_q4_cache_apply(ctx, ggml_backend_xdna_q4_shape::m9216, up_rows, rows, mapped + q4_one)) return bf16_selected ? -1 : 0;
             ggml_backend_xdna_sync_host_written_bo(*bo, "DEV-22 combined Gate/Up persistent Q4 BO");
             ggml_backend_xdna_backend_context::gate_up_weight_entry entry;
             entry.up_rows = up_rows;
@@ -3588,7 +2830,7 @@ static int ggml_backend_xdna_run_gate_up_pair(
         std::memcpy(ctx->gate_up_buf_q8, q8.data(), q8_bytes);
         ggml_backend_xdna_sync_host_written_bo(*ctx->gate_up_bo_q8, "DEV-22 shared Q8 activation BO");
         GGML_XDNA_DIAG_ONLY(const auto gate_up_submit_start = std::chrono::steady_clock::now();)
-        auto run = (*ctx->q4_m9216_kernel)(opcode, *ctx->gate_up_bo_instr,
+        auto run = (*selected_kernel)(opcode, *ctx->gate_up_bo_instr,
             static_cast<uint32_t>(ctx->gate_up_instructions.size()), *q4bo, *ctx->gate_up_bo_q8, *ctx->gate_up_bo_out);
         submitted = true;
         ++ctx->gate_up_submissions;
@@ -3602,20 +2844,16 @@ static int ggml_backend_xdna_run_gate_up_pair(
         std::memcpy(gate->data, ctx->gate_up_buf_out, out_one);
         std::memcpy(up->data, ctx->gate_up_buf_out + rows, out_one);
         ++ctx->gate_up_pairs_fused;
+        std::fprintf(stderr, "XDNA_GATE_UP_DISPATCH variant=%s gate_node=%s up_node=%s M=9216 K=2560 rhs=1 kernel=%s xclbin_sha256=%s instruction_sha256=%s\n",
+            ggml_xdna::gate_up_variant_name(ctx->gate_up_selected_variant), ggml_get_name(gate), ggml_get_name(up),
+            bf16_selected ? ctx->gate_up_bf16_kernel->get_name().c_str() : ctx->kernel_name.c_str(), xclbin_sha, inst_sha);
 
         return 1;
     } catch (const std::exception & e) {
         std::fprintf(stderr, "ggml_xdna: Gate/Up combined dispatch failed: %s\n", e.what());
-        return submitted ? -1 : 0;
+        return submitted || bf16_selected ? -1 : 0;
     }
 }
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-bool ggml_backend_xdna_diagnostic_convert_q4_native(
-        ggml_backend_xdna_backend_context * ctx, size_t rows, const void * native, void * transport) {
-    if (rows != 4096 && rows != 9216) return false;
-    return ggml_backend_xdna_q4_cache_apply(ctx, ggml_backend_xdna_q4_shape_from_rows(rows), native, rows, transport);
-}
-#endif
 
 static bool ggml_backend_xdna_run_batched_shape(
         ggml_backend_xdna_backend_context * ctx, ggml_backend_xdna_batched_state & state,
@@ -3624,9 +2862,6 @@ static bool ggml_backend_xdna_run_batched_shape(
         const char * node_name, int64_t k, int64_t rhs
 #if defined(GGML_XDNA_RUNTIME_TRACE)
         , const ggml_backend_xdna_runtime_trace_node * trace_node
-#endif
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-        , const struct ggml_tensor * node, int graph_node_index, uint64_t causal_sequence_id, bool causal_selected
 #endif
         ) {
     constexpr size_t block_count = 10, q4_transport_block_bytes = 152;
@@ -3638,21 +2873,6 @@ static bool ggml_backend_xdna_run_batched_shape(
 #if defined(GGML_XDNA_RUNTIME_TRACE)
     uint64_t trace_submission_id = 0;
     const char * trace_kernel_name = ctx->kernel_name.c_str();
-#endif
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-    const bool history_capture = ggml_backend_xdna_diagnostic_capture_enabled(ctx);
-    uint64_t history_id = 0;
-    const char * history_failure_phase = "prepare";
-    if (history_capture) {
-        if (!ggml_backend_xdna_diagnostic_capture_can_submit(ctx)) return false;
-        history_id = ggml_backend_xdna_diagnostic_capture_reserve(ctx);
-        if (history_id == 0) return false;
-    }
-#endif
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-    #if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-    static uint64_t trace_sequence_id = 0;
-#endif
 #endif
     try {
         auto & device = *ctx->device_context->xrt_device;
@@ -3700,46 +2920,10 @@ static bool ggml_backend_xdna_run_batched_shape(
             GGML_XDNA_DIAG_ONLY(const auto t1 = std::chrono::steady_clock::now();)
             GGML_XDNA_DIAG_ONLY(ctx->timers.q8_sync_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();)
         }
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-        if (causal_selected) {
-            if (state.rows != 4096 || node == nullptr) return false;
-            const auto metadata = ggml_backend_xdna_causal_metadata(node, graph_node_index, state.rows, k, std::nullopt, std::nullopt);
-            if (!ggml_backend_xdna_causal_capture_prepare(causal_sequence_id, metadata, q4_rows, q4_rows_bytes, state.buf_q8, q8_row_bytes)) return false;
-        }
-#endif
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-        if (history_capture) {
-            bool semantic_target = false;
-            if (k != 2560 || rhs != 1 || !node_name ||
-                !ggml_backend_xdna_diagnostic_capture_prepare(ctx, history_id, node_name, static_cast<int64_t>(state.rows), k, rhs, 3u,
-                    state.buf_instr, instruction_bytes, state.buf_q4, state.rows * q4_transport_row_bytes,
-                    state.buf_q8, q8_row_bytes, &semantic_target)) {
-                if (!ggml_backend_xdna_diagnostic_capture_session_failed()) ggml_backend_xdna_diagnostic_capture_fail(ctx, history_id, "prepare", "input_validation", "capture input preparation failed");
-                return false;
-            }
-            if (semantic_target) return false;
-        }
-#endif
         {
             const size_t shape_index = static_cast<size_t>(ggml_backend_xdna_q4_shape_from_rows(state.rows));
             GGML_XDNA_DIAG_ONLY(auto & timing = ctx->shape_timing[shape_index];)
             GGML_XDNA_DIAG_ONLY(const auto submit_begin = std::chrono::steady_clock::now();)
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-            trace_sequence_id++;
-#endif
-            #if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-            if (std::getenv("GGML_XDNA_XRT_SEQUENCE_TRACE") != nullptr) {
-                std::fprintf(stderr, "XDNA_XRT_SEQUENCE seq=%llu BEFORE kernel shape=M%zu node=batched opcode=3 K=2560 rhs=1 instr_bytes=%zu instr_count=%u kernel=%p hw_context=%p group_ids=%u,%u,%u,%u\n",
-                    static_cast<unsigned long long>(trace_sequence_id), state.rows, instruction_bytes, instruction_count,
-                    static_cast<void *>(state.kernel.get()), static_cast<void *>(state.hw_context.get()),
-                    state.kernel->group_id(1), state.kernel->group_id(3), state.kernel->group_id(4), state.kernel->group_id(5));
-            }
-#endif
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-            history_failure_phase = "submit_record";
-            if (history_capture && !ggml_backend_xdna_diagnostic_capture_submitted(ctx, history_id)) return false;
-            history_failure_phase = "wait";
-#endif
 #if defined(GGML_XDNA_RUNTIME_TRACE)
             trace_submission_id = trace_node == nullptr
                 ? 0 : ggml_backend_xdna_runtime_trace_next_submission_id();
@@ -3764,22 +2948,9 @@ static bool ggml_backend_xdna_run_batched_shape(
 #else
             auto run = (*state.kernel)(3u, *state.bo_instr, instruction_count, *state.bo_q4, *state.bo_q8, *state.bo_out);
 #endif
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-            (void) ggml_backend_xdna_causal_capture_event(causal_sequence_id, "KERNEL_CALL_RETURNED");
-#endif
-            #if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-            if (std::getenv("GGML_XDNA_XRT_SEQUENCE_TRACE") != nullptr) {
-                std::fprintf(stderr, "XDNA_XRT_SEQUENCE seq=%llu AFTER kernel run_created shape=M%zu\n", static_cast<unsigned long long>(trace_sequence_id), state.rows);
-                std::fprintf(stderr, "XDNA_XRT_SEQUENCE seq=%llu BO instr=%p q4=%p q8=%p out=%p persistent_q4=0\n", static_cast<unsigned long long>(trace_sequence_id), static_cast<void *>(state.bo_instr.get()), static_cast<void *>(state.bo_q4.get()), static_cast<void *>(state.bo_q8.get()), static_cast<void *>(state.bo_out.get()));
-                std::fprintf(stderr, "XDNA_XRT_SEQUENCE seq=%llu BEFORE run.wait()\n", static_cast<unsigned long long>(trace_sequence_id));
-            }
-#endif
             GGML_XDNA_DIAG_ONLY(const auto submit_end = std::chrono::steady_clock::now();)
             GGML_XDNA_DIAG_ONLY(timing.submit_ms += std::chrono::duration<double, std::milli>(submit_end - submit_begin).count();)
             GGML_XDNA_DIAG_ONLY(const auto wait_begin = std::chrono::steady_clock::now();)
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-            (void) ggml_backend_xdna_causal_capture_event(causal_sequence_id, "WAIT_ENTER");
-#endif
             GGML_XDNA_DIAG_ONLY(++ctx->xrt_runs; ++ctx->run_waits;)
 #if defined(GGML_XDNA_RUNTIME_TRACE)
             const ert_cmd_state completion_state = ggml_backend_xdna_runtime_trace_wait(
@@ -3787,25 +2958,10 @@ static bool ggml_backend_xdna_run_batched_shape(
 #else
             const ert_cmd_state completion_state = ggml_backend_xdna_wait_run(run, GGML_XDNA_ERT_WAIT_LIMIT);
 #endif
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-            (void) ggml_backend_xdna_causal_capture_event(causal_sequence_id, "WAIT_RETURN");
-#endif
-            #if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-            if (std::getenv("GGML_XDNA_XRT_SEQUENCE_TRACE") != nullptr) {
-                std::fprintf(stderr, "XDNA_XRT_SEQUENCE seq=%llu AFTER run.wait()\n", static_cast<unsigned long long>(trace_sequence_id));
-            }
-#endif
             if (completion_state != ERT_CMD_STATE_COMPLETED) {
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-                std::fprintf(stderr,
-                    "ggml_xdna: batched Q4 wait failed M=%zu K=%zu state=%d name=%s expected=COMPLETED\n",
-                    state.rows, k, static_cast<int>(completion_state), ggml_backend_xdna_ert_cmd_state_name(completion_state));
-                if (history_capture) ggml_backend_xdna_diagnostic_capture_fail(ctx, history_id, "wait", "wait_incomplete", "XRT wait returned non-COMPLETED state");
-#else
                 std::fprintf(stderr,
                     "ggml_xdna: ggml_backend_xdna_run_batched_shape M=%zu K=%zu wait_state=%d expected=%d\n",
                     state.rows, k, static_cast<int>(completion_state), static_cast<int>(ERT_CMD_STATE_COMPLETED));
-#endif
                 return false;
             }
             GGML_XDNA_DIAG_ONLY(const auto wait_end = std::chrono::steady_clock::now();)
@@ -3815,14 +2971,6 @@ static bool ggml_backend_xdna_run_batched_shape(
         }
         {
             GGML_XDNA_DIAG_ONLY(const auto t0 = std::chrono::steady_clock::now();)
-            #if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-            if (std::getenv("GGML_XDNA_XRT_SEQUENCE_TRACE") != nullptr) {
-                std::fprintf(stderr, "XDNA_XRT_SEQUENCE seq=%llu BEFORE output sync shape=M%zu\n", static_cast<unsigned long long>(trace_sequence_id), state.rows);
-            }
-#endif
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-            history_failure_phase = "output_sync";
-#endif
 #if defined(GGML_XDNA_RUNTIME_TRACE)
             if (trace_node != nullptr) {
                 try {
@@ -3839,32 +2987,15 @@ static bool ggml_backend_xdna_run_batched_shape(
 #endif
             state.bo_out->sync(XCL_BO_SYNC_BO_FROM_DEVICE);
             GGML_XDNA_DIAG_ONLY(++ctx->output_from_device;)
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-            (void) ggml_backend_xdna_causal_capture_event(causal_sequence_id, "OUTPUT_SYNC_RETURN");
-#endif
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-            if (history_capture && !ggml_backend_xdna_diagnostic_capture_completed(ctx, history_id, state.buf_out, result_bytes)) return false;
-#endif
             std::memcpy(result, state.buf_out, result_bytes);
 #if defined(GGML_XDNA_RUNTIME_TRACE)
             if (trace_node != nullptr) ggml_backend_xdna_runtime_trace_event(*trace_node, trace_submission_id, trace_kernel_name, "batched", -1, "RESULT_COPY_DONE", "ERT_CMD_STATE_COMPLETED");
 #endif
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-            (void) ggml_backend_xdna_causal_capture_event(causal_sequence_id, "RESULT_COPY_RETURN");
-#endif
             GGML_XDNA_DIAG_ONLY(const auto t1 = std::chrono::steady_clock::now();)
-            #if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-            if (std::getenv("GGML_XDNA_XRT_SEQUENCE_TRACE") != nullptr) {
-                std::fprintf(stderr, "XDNA_XRT_SEQUENCE seq=%llu AFTER output sync shape=M%zu\n", static_cast<unsigned long long>(trace_sequence_id), state.rows);
-            }
-#endif
             GGML_XDNA_DIAG_ONLY(ctx->timers.output_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();)
         }
         return true;
     } catch (...) {
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-        if (history_capture) ggml_backend_xdna_diagnostic_capture_fail(ctx, history_id, history_failure_phase, "submission_or_recording", "captured submission failed");
-#endif
         return false;
     }
 }
@@ -3921,9 +3052,6 @@ static xrt::bo * ggml_backend_xdna_m9216_weight_bo(
             transport_bytes,
             XRT_BO_FLAGS_HOST_ONLY,
             ctx->q4_m9216_kernel->group_id(3));
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-        const uint64_t resource_generation = ggml_backend_xdna_new_resource_generation(ctx);
-#endif
 
         void * mapped = bo->map<void *>();
 
@@ -3940,9 +3068,6 @@ static xrt::bo * ggml_backend_xdna_m9216_weight_bo(
         entry_t entry;
         entry.mapped_bytes = transport_bytes;
         entry.bo = std::move(bo);
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-        entry.diagnostic_generation_id = resource_generation;
-#endif
 
         auto & stored = ctx->q4_m9216_weight_bos[q4_rows];
         stored = std::move(entry);
@@ -3972,9 +3097,6 @@ static bool ggml_backend_xdna_run_q4k_q8k_k2560_m9216(
         size_t activation_elements,
         float * result,
         size_t result_bytes
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-        , const struct ggml_tensor * node, int graph_node_index, uint64_t causal_sequence_id, bool causal_selected
-#endif
 #if defined(GGML_XDNA_RUNTIME_TRACE)
         , const ggml_backend_xdna_runtime_trace_node * trace_node
 #endif
@@ -4035,195 +3157,14 @@ static bool ggml_backend_xdna_run_q4k_q8k_k2560_m9216(
     uint64_t trace_submission_id = 0;
     const char * trace_kernel_name = ctx->kernel_name.c_str();
 #endif
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-    const char * q4_control_gate_value = std::getenv("GGML_XDNA_DIAG_Q4_ORD7_AT_ORD8");
-    const bool q4_control_requested = q4_control_gate_value != nullptr && std::strcmp(q4_control_gate_value, "1") == 0;
-    if (q4_control_gate_value != nullptr && !q4_control_requested) {
-        std::fprintf(stderr, "XDNA_Q4_CONTROL_ABORT reason=invalid_gate_value\n");
-        std::fprintf(stderr, "XDNA_Q4_CONTROL_ONLY_TRANSPORT_BYTES_CHANGED=NO reason=invalid_gate_value\n");
-        return false;
-    }
-    if (!ctx->q4_control_gate_checked) {
-        ctx->q4_control_gate_checked = true;
-        ctx->q4_control_enabled = q4_control_requested;
-        if (q4_control_requested) {
-            const char * persistent = std::getenv("GGML_XDNA_Q4K_PERSISTENT_WEIGHTS");
-            const char * cache = std::getenv("GGML_XDNA_Q4K_TRANSPORT_CACHE");
-            const char * conflict = ggml_backend_xdna_q4_control_conflicting_env();
-            const char * profile_env_error = ggml_backend_xdna_profile_environment_error();
-            if (persistent == nullptr || std::strcmp(persistent, "0") != 0 ||
-                cache == nullptr || std::strcmp(cache, "0") != 0 || conflict != nullptr || profile_env_error != nullptr) {
-                std::fprintf(stderr, "XDNA_Q4_CONTROL_ABORT reason=environment_invariant persistent=%s cache=%s conflict=%s profile_env=%s\n",
-                    persistent != nullptr ? persistent : "unset", cache != nullptr ? cache : "unset",
-                    conflict != nullptr ? conflict : "none", profile_env_error != nullptr ? profile_env_error : "validated");
-                std::fprintf(stderr, "XDNA_Q4_CONTROL_ONLY_TRANSPORT_BYTES_CHANGED=NO reason=environment_invariant\n");
-                return false;
-            }
-            try {
-                ctx->q4_control_snapshot = std::make_unique<uint8_t[]>(q4_transport_bytes);
-                ctx->q4_control_snapshot_bytes = q4_transport_bytes;
-            } catch (const std::exception & e) {
-                std::fprintf(stderr, "XDNA_Q4_CONTROL_ABORT reason=snapshot_preallocation error=%s\n", e.what());
-                std::fprintf(stderr, "XDNA_Q4_CONTROL_ONLY_TRANSPORT_BYTES_CHANGED=NO reason=snapshot_preallocation\n");
-                return false;
-            } catch (...) {
-                std::fprintf(stderr, "XDNA_Q4_CONTROL_ABORT reason=snapshot_preallocation\n");
-                std::fprintf(stderr, "XDNA_Q4_CONTROL_ONLY_TRANSPORT_BYTES_CHANGED=NO reason=snapshot_preallocation\n");
-                return false;
-            }
-            std::fprintf(stderr, "XDNA_Q4_CONTROL_SNAPSHOT_PREALLOCATED bytes=%zu before_ordinal=1\n", q4_transport_bytes);
-        }
-    } else if (ctx->q4_control_enabled != q4_control_requested) {
-        std::fprintf(stderr, "XDNA_Q4_CONTROL_ABORT reason=gate_changed_during_session\n");
-        std::fprintf(stderr, "XDNA_Q4_CONTROL_ONLY_TRANSPORT_BYTES_CHANGED=NO reason=gate_changed_during_session\n");
-        return false;
-    }
-#endif
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-    const uint64_t submission_sequence_id =
-        ggml_backend_xdna_m9216_submission_sequence.fetch_add(1, std::memory_order_relaxed) + 1;
-#endif
 
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-    const bool history_capture = ggml_backend_xdna_diagnostic_capture_enabled(ctx);
-    uint64_t history_id = 0;
-    const char * history_failure_phase = "prepare";
-    if (history_capture) {
-        if (!ggml_backend_xdna_diagnostic_capture_can_submit(ctx)) return false;
-        history_id = ggml_backend_xdna_diagnostic_capture_reserve(ctx);
-        if (history_id == 0) return false;
-    }
-#endif
 
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-    const uint64_t capture_index = ++ctx->m9216_diagnostic_ordinal;
-    const bool trace_ordinal8_target = capture_index == 8 && k == 2560 && rhs == 1 && std::strcmp(node_name, "ffn_up-3") == 0;
-#endif
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-    if (ctx->q4_control_enabled) {
-        const char * persistent_env = std::getenv("GGML_XDNA_Q4K_PERSISTENT_WEIGHTS");
-        const char * cache_env = std::getenv("GGML_XDNA_Q4K_TRANSPORT_CACHE");
-        const char * conflicting_env = ggml_backend_xdna_q4_control_conflicting_env();
-        const char * profile_env_error = ggml_backend_xdna_profile_environment_error();
-        if (persistent_env == nullptr || std::strcmp(persistent_env, "0") != 0 ||
-            cache_env == nullptr || std::strcmp(cache_env, "0") != 0 || conflicting_env != nullptr || profile_env_error != nullptr) {
-            std::fprintf(stderr, "XDNA_Q4_CONTROL_ONLY_TRANSPORT_BYTES_CHANGED=NO reason=environment_changed conflict=%s profile_env=%s\n",
-                conflicting_env != nullptr ? conflicting_env : "none", profile_env_error != nullptr ? profile_env_error : "validated");
-            std::fprintf(stderr, "XDNA_Q4_CONTROL_ABORT reason=environment_changed\n");
-            return false;
-        }
-        const bool source_target = capture_index == 7 && rows == 9216 && k == 2560 && rhs == 1 && node_name != nullptr && std::strcmp(node_name, "ffn_gate-3") == 0;
-        const bool control_target = capture_index == 8 && rows == 9216 && k == 2560 && rhs == 1 && node_name != nullptr && std::strcmp(node_name, "ffn_up-3") == 0;
-        if ((capture_index == 7 && !source_target) || (capture_index == 8 && !control_target) || capture_index > 8) {
-            std::fprintf(stderr, "XDNA_Q4_CONTROL_ABORT reason=unexpected_ordinal ordinal=%llu node=%s M=%zu K=%lld RHS=%lld\n",
-                static_cast<unsigned long long>(capture_index), node_name != nullptr ? node_name : "(null)", rows,
-                static_cast<long long>(k), static_cast<long long>(rhs));
-            std::fprintf(stderr, "XDNA_Q4_CONTROL_ONLY_TRANSPORT_BYTES_CHANGED=NO reason=unexpected_ordinal\n");
-            return false;
-        }
-        if (capture_index == 8 && (!ctx->q4_control_snapshot_valid ||
-            ctx->q4_control_snapshot == nullptr || ctx->q4_control_snapshot_bytes != q4_transport_bytes)) {
-            std::fprintf(stderr, "XDNA_Q4_CONTROL_ABORT reason=ordinal7_snapshot_unavailable ordinal=8\n");
-            std::fprintf(stderr, "XDNA_Q4_CONTROL_ONLY_TRANSPORT_BYTES_CHANGED=NO reason=ordinal7_snapshot_unavailable\n");
-            return false;
-        }
-    }
-#endif
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-    std::vector<uint8_t> replay_native;
-    std::vector<float> replay_activation;
-    if (const char * p = std::getenv("GGML_XDNA_BH1_REPLAY_NATIVE_Q4")) {
-        replay_native.resize(q4_transport_bytes / 1520 * 1440); std::ifstream in(p, std::ios::binary); if (!in.read(reinterpret_cast<char *>(replay_native.data()), static_cast<std::streamsize>(replay_native.size()))) return false; q4_rows = replay_native.data();
-    }
-    if (const char * p = std::getenv("GGML_XDNA_BH1_REPLAY_F32")) {
-        replay_activation.resize(activation_elements); std::ifstream in(p, std::ios::binary); if (!in.read(reinterpret_cast<char *>(replay_activation.data()), static_cast<std::streamsize>(replay_activation.size() * sizeof(float)))) return false; activations = replay_activation.data();
-    }
-#endif
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-    char q4_native_sha[65];
-    char q8_sha[65] = "NOT_READY";
-    char instruction_sha[65] = "NOT_READY";
-    char q4_transport_sha[65] = "NOT_CAPTURED";
-    ert_cmd_state trace_pre_wait_state = ERT_CMD_STATE_NEW;
-    ert_cmd_state trace_wait_returned_state = ERT_CMD_STATE_NEW;
-    uint64_t trace_kernel_ns = 0, trace_state_query_ns = 0, trace_wait_ns = 0, trace_output_sync_ns = 0;
-    const char * trace_offline_pre = "not_taken";
-    const char * trace_offline_post = "not_taken";
-    std::snprintf(q4_native_sha, sizeof(q4_native_sha), "SKIPPED");
-#endif
-    #if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-    static uint64_t trace_sequence_id = 1000000;
-#endif
     try {
         xrt::device & device =
             *ctx->device_context->xrt_device;
 
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-        const bool timed_wait_diag = std::getenv("GGML_XDNA_DIAG_TIMED_WAIT") != nullptr;
-        const bool recreate_bundle = std::strcmp(node_name, "ffn_gate-4") == 0 && std::getenv("GGML_XDNA_DIAG_RECREATE_M9216_BUNDLE_BEFORE_9") != nullptr;
-        if (std::getenv("GGML_XDNA_DIAG_RECREATE_M9216_BUNDLE_BEFORE_9") != nullptr) std::fprintf(stderr, "XDNA_BUFFER_OBJECT node=%s K=%d M=%zu rhs=1 ordinal=%llu recreate=%d\n", node_name, 2560, rows, static_cast<unsigned long long>(capture_index), recreate_bundle ? 1 : 0);
-        const char * reset_stage = std::getenv("GGML_XDNA_BQ1_STAGE");
-        if (capture_index == 2 && reset_stage != nullptr && std::strcmp(reset_stage, "bo1") == 0) {
-            const std::string kernel_name = ctx->q4_m9216_kernel->get_name();
-            std::fprintf(stderr, "XDNA_RESOURCE_RESET BUFFER_OBJECT_ORDER BEFORE kernel_reset\n"); ctx->q4_m9216_kernel.reset(); std::fprintf(stderr, "XDNA_RESOURCE_RESET BUFFER_OBJECT_ORDER AFTER kernel_reset\n");
-            std::fprintf(stderr, "XDNA_RESOURCE_RESET BUFFER_OBJECT_ORDER BEFORE instr_reset\n"); ctx->q4_m9216_bo_instr.reset(); std::fprintf(stderr, "XDNA_RESOURCE_RESET BUFFER_OBJECT_ORDER AFTER instr_reset\n");
-            std::fprintf(stderr, "XDNA_RESOURCE_RESET BUFFER_OBJECT_ORDER BEFORE q4_reset\n"); ctx->q4_m9216_bo_q4.reset(); std::fprintf(stderr, "XDNA_RESOURCE_RESET BUFFER_OBJECT_ORDER AFTER q4_reset\n");
-            std::fprintf(stderr, "XDNA_RESOURCE_RESET BUFFER_OBJECT_ORDER BEFORE q8_reset\n"); ctx->q4_m9216_bo_q8.reset(); std::fprintf(stderr, "XDNA_RESOURCE_RESET BUFFER_OBJECT_ORDER AFTER q8_reset\n");
-            std::fprintf(stderr, "XDNA_RESOURCE_RESET BUFFER_OBJECT_ORDER BEFORE out_reset\n"); ctx->q4_m9216_bo_out.reset(); std::fprintf(stderr, "XDNA_RESOURCE_RESET BUFFER_OBJECT_ORDER AFTER out_reset\n");
-            ctx->q4_m9216_weight_bos.clear(); ctx->q4_m9216_bos_initialized = false;
-            std::fprintf(stderr, "XDNA_RESOURCE_RESET BUFFER_OBJECT_ORDER BEFORE hw_context_reset\n"); ctx->q4_m9216_hw_context.reset(); std::fprintf(stderr, "XDNA_RESOURCE_RESET BUFFER_OBJECT_ORDER AFTER hw_context_reset\n");
-            device.register_xclbin(*ctx->q4_m9216_xclbin);
-            ctx->q4_m9216_hw_context = std::make_shared<xrt::hw_context>(device, ctx->q4_m9216_xclbin->get_uuid());
-            ctx->m9216_hw_context_generation = ggml_backend_xdna_new_resource_generation(ctx);
-            ctx->q4_m9216_kernel = std::make_unique<xrt::kernel>(*ctx->q4_m9216_hw_context, kernel_name);
-            ctx->m9216_kernel_generation = ggml_backend_xdna_new_resource_generation(ctx);
-            std::fprintf(stderr, "XDNA_RESOURCE_RESET BUFFER_OBJECT_ORDER RECREATE kernel=%p hw_context=%p groups=%u,%u,%u,%u\n", static_cast<void *>(ctx->q4_m9216_kernel.get()), static_cast<void *>(ctx->q4_m9216_hw_context.get()), ctx->q4_m9216_kernel->group_id(1), ctx->q4_m9216_kernel->group_id(3), ctx->q4_m9216_kernel->group_id(4), ctx->q4_m9216_kernel->group_id(5));
-        }
-        if (capture_index == 2 && reset_stage != nullptr && std::strcmp(reset_stage, "bo1") != 0 && std::strcmp(reset_stage, "none") != 0) {
-            const bool reset_kernel = std::strcmp(reset_stage, "kernel") == 0 || std::strcmp(reset_stage, "context") == 0 || std::strcmp(reset_stage, "xclbin") == 0;
-            const bool reset_context = std::strcmp(reset_stage, "context") == 0 || std::strcmp(reset_stage, "xclbin") == 0;
-            const bool reset_xclbin = std::strcmp(reset_stage, "xclbin") == 0;
-            std::fprintf(stderr, "XDNA_RESOURCE_RESET PARTIAL BEFORE stage=%s m9216_bos=%d weight_bos=%zu\n", reset_stage, ctx->q4_m9216_bos_initialized ? 1 : 0, ctx->q4_m9216_weight_bos.size());
-            std::fprintf(stderr, "XDNA_RESOURCE_RESET BEFORE instr_reset\n"); ctx->q4_m9216_bo_instr.reset(); std::fprintf(stderr, "XDNA_RESOURCE_RESET AFTER instr_reset\n");
-            std::fprintf(stderr, "XDNA_RESOURCE_RESET BEFORE q4_reset\n"); ctx->q4_m9216_bo_q4.reset(); std::fprintf(stderr, "XDNA_RESOURCE_RESET AFTER q4_reset\n");
-            std::fprintf(stderr, "XDNA_RESOURCE_RESET BEFORE q8_reset\n"); ctx->q4_m9216_bo_q8.reset(); std::fprintf(stderr, "XDNA_RESOURCE_RESET AFTER q8_reset\n");
-            std::fprintf(stderr, "XDNA_RESOURCE_RESET BEFORE out_reset\n"); ctx->q4_m9216_bo_out.reset(); std::fprintf(stderr, "XDNA_RESOURCE_RESET AFTER out_reset\n");
-            ctx->q4_m9216_weight_bos.clear();
-            ctx->q4_m9216_bos_initialized = false;
-            if (reset_kernel) {
-                const std::string kernel_name = ctx->q4_m9216_kernel->get_name();
-                std::fprintf(stderr, "XDNA_RESOURCE_RESET BEFORE kernel_reset\n"); ctx->q4_m9216_kernel.reset(); std::fprintf(stderr, "XDNA_RESOURCE_RESET AFTER kernel_reset\n");
-                if (reset_context) { std::fprintf(stderr, "XDNA_RESOURCE_RESET BEFORE hw_context_reset\n"); ctx->q4_m9216_hw_context.reset(); std::fprintf(stderr, "XDNA_RESOURCE_RESET AFTER hw_context_reset\n"); }
-                if (reset_xclbin) { std::fprintf(stderr, "XDNA_RESOURCE_RESET BEFORE xclbin_reset\n"); ctx->q4_m9216_xclbin.reset(); std::fprintf(stderr, "XDNA_RESOURCE_RESET AFTER xclbin_reset\n"); ctx->q4_m9216_xclbin = std::make_shared<xrt::xclbin>(ctx->q4_m9216_xclbin_path); device.register_xclbin(*ctx->q4_m9216_xclbin); std::fprintf(stderr, "XDNA_RESOURCE_RESET xclbin_recreated uuid=%s\n", ctx->q4_m9216_xclbin->get_uuid().to_string().c_str()); }
-                if (reset_context) { ctx->q4_m9216_hw_context = std::make_shared<xrt::hw_context>(device, ctx->q4_m9216_xclbin->get_uuid()); ctx->m9216_hw_context_generation = ggml_backend_xdna_new_resource_generation(ctx); }
-                ctx->q4_m9216_kernel = std::make_unique<xrt::kernel>(*ctx->q4_m9216_hw_context, kernel_name);
-                ctx->m9216_kernel_generation = ggml_backend_xdna_new_resource_generation(ctx);
-                std::fprintf(stderr, "XDNA_RESOURCE_RESET RECREATE stage=%s kernel=%p hw_context=%p groups=%u,%u,%u,%u\n", reset_stage, static_cast<void *>(ctx->q4_m9216_kernel.get()), static_cast<void *>(ctx->q4_m9216_hw_context.get()), ctx->q4_m9216_kernel->group_id(1), ctx->q4_m9216_kernel->group_id(3), ctx->q4_m9216_kernel->group_id(4), ctx->q4_m9216_kernel->group_id(5));
-            }
-        }
-        if (recreate_bundle) {
-            const std::string kernel_name = ctx->q4_m9216_kernel->get_name();
-            ctx->q4_m9216_kernel.reset();
-            ctx->q4_m9216_bo_instr.reset();
-            ctx->q4_m9216_bo_q4.reset();
-            ctx->q4_m9216_bo_q8.reset();
-            ctx->q4_m9216_bo_out.reset();
-            ctx->q4_m9216_bos_initialized = false;
-            ctx->q4_m9216_hw_context.reset();
-            device.register_xclbin(*ctx->q4_m9216_xclbin);
-            ctx->q4_m9216_hw_context = std::make_shared<xrt::hw_context>(device, ctx->q4_m9216_xclbin->get_uuid());
-            ctx->m9216_hw_context_generation = ggml_backend_xdna_new_resource_generation(ctx);
-            ctx->q4_m9216_kernel = std::make_unique<xrt::kernel>(*ctx->q4_m9216_hw_context, kernel_name);
-            ctx->m9216_kernel_generation = ggml_backend_xdna_new_resource_generation(ctx);
-            std::fprintf(stderr, "XDNA_BUNDLE_RECREATE ordinal=9 kernel=%p hw_context=%p groups=%u,%u,%u,%u\n", static_cast<void *>(ctx->q4_m9216_kernel.get()), static_cast<void *>(ctx->q4_m9216_hw_context.get()), ctx->q4_m9216_kernel->group_id(1), ctx->q4_m9216_kernel->group_id(3), ctx->q4_m9216_kernel->group_id(4), ctx->q4_m9216_kernel->group_id(5));
-        }
-#endif
         xrt::kernel & kernel =
             *ctx->q4_m9216_kernel;
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-        ggml_backend_xdna_diagnostic_capture_payload(capture_index, "q4_native.bin", q4_rows, q4_transport_bytes / 1520 * 1440);
-        ggml_backend_xdna_diagnostic_capture_payload(capture_index, "activation_f32.bin", activations, activation_elements * sizeof(float));
-#endif
 
         const uint32_t instruction_count =
             static_cast<uint32_t>(
@@ -4232,10 +3173,6 @@ static bool ggml_backend_xdna_run_q4k_q8k_k2560_m9216(
         const size_t instruction_bytes =
             static_cast<size_t>(instruction_count) *
             sizeof(uint32_t);
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-        ggml_backend_xdna_m9216_digest(
-            ctx->q4_m9216_instructions.data(), instruction_bytes, instruction_sha);
-#endif
 
         if (!ctx->q4_m9216_bos_initialized) {
             GGML_XDNA_XRT_TRACE(ctx, "M9216", "BO_SET_CREATE", "ALLOCATE_AND_MAP", "BEGIN",
@@ -4310,12 +3247,6 @@ static bool ggml_backend_xdna_run_q4k_q8k_k2560_m9216(
 
             ctx->q4_m9216_buf_out =
                 buf_out;
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-            ctx->m9216_instruction_bo_generation = ggml_backend_xdna_new_resource_generation(ctx);
-            ctx->m9216_shared_q4_bo_generation = ggml_backend_xdna_new_resource_generation(ctx);
-            ctx->m9216_q8_bo_generation = ggml_backend_xdna_new_resource_generation(ctx);
-            ctx->m9216_output_bo_generation = ggml_backend_xdna_new_resource_generation(ctx);
-#endif
 
             ctx->q4_m9216_instruction_count =
                 instruction_count;
@@ -4337,38 +3268,14 @@ static bool ggml_backend_xdna_run_q4k_q8k_k2560_m9216(
                 "ggml_xdna: persistent M=9216 instruction BO mismatch\n");
             return false;
         }
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-        ggml_backend_xdna_diagnostic_capture_payload(capture_index, "instructions.bin", ctx->q4_m9216_instructions.data(), instruction_bytes);
-#endif
 
         // persistent Q4_K weights: prefer this tensor's own
         // persistent, already-filled, already-synced BO.  nullptr means the
         // existing shared BO + per-call convert/sync path below is used.
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-        const char * replay_q4_path = std::getenv("GGML_XDNA_BH1_REPLAY_Q4_TRANSPORT");
-        const char * replay_q8_path = std::getenv("GGML_XDNA_BH1_REPLAY_Q8");
-#endif
         xrt::bo * persistent_q4 =
             ggml_backend_xdna_m9216_weight_bo(
                 ctx, q4_rows, q4_transport_bytes);
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-        uint64_t persistent_q4_generation = 0;
-        if (persistent_q4 != nullptr) {
-            const auto it = ctx->q4_m9216_weight_bos.find(q4_rows);
-            if (it != ctx->q4_m9216_weight_bos.end()) persistent_q4_generation = it->second.diagnostic_generation_id;
-        }
-#endif
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-        if (recreate_bundle) persistent_q4 = nullptr;
-#endif
 
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-        if (replay_q4_path != nullptr) {
-            persistent_q4 = nullptr;
-            std::ifstream in(replay_q4_path, std::ios::binary);
-            if (!in.read(static_cast<char *>(ctx->q4_m9216_buf_q4), static_cast<std::streamsize>(q4_transport_bytes))) return false;
-        }
-#endif
         xrt::bo & bo_q4 =
             persistent_q4 != nullptr
                 ? *persistent_q4
@@ -4380,11 +3287,7 @@ static bool ggml_backend_xdna_run_q4k_q8k_k2560_m9216(
         xrt::bo & bo_out =
             *ctx->q4_m9216_bo_out;
 
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-        if (persistent_q4 == nullptr && replay_q4_path == nullptr) {
-#else
         if (persistent_q4 == nullptr) {
-#endif
             if (!ggml_backend_xdna_q4_cache_apply(
                     ctx, ggml_backend_xdna_q4_shape::m9216,
                     q4_rows, rows, ctx->q4_m9216_buf_q4)) {
@@ -4392,21 +3295,8 @@ static bool ggml_backend_xdna_run_q4k_q8k_k2560_m9216(
             }
         }
 
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-        if (ggml_backend_xdna_diagnostic_capture_payload_enabled()) {
-            void * transport = persistent_q4 != nullptr ? persistent_q4->map<void *>() : ctx->q4_m9216_buf_q4;
-            ggml_backend_xdna_diagnostic_capture_payload(capture_index, "q4_transport.bin", transport, q4_transport_bytes);
-            std::fprintf(stderr, "XDNA_PAYLOAD capture index=%llu q4_mode=%s q4_bo=%p mapped=%p\n", static_cast<unsigned long long>(capture_index), persistent_q4 != nullptr ? "persistent" : "shared", static_cast<void *>(persistent_q4), transport);
-        }
-#endif
         {
             GGML_XDNA_DIAG_ONLY(const auto t0 = std::chrono::steady_clock::now();)
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-            if (replay_q8_path != nullptr) {
-                std::ifstream in(replay_q8_path, std::ios::binary);
-                if (!in.read(static_cast<char *>(ctx->q4_m9216_buf_q8), static_cast<std::streamsize>(q8_row_bytes))) return false;
-            } else
-#endif
             {
                 std::vector<block_q8_K> q8_blocks(block_count);
                 std::memset(q8_blocks.data(), 0, q8_row_bytes);
@@ -4414,120 +3304,17 @@ static bool ggml_backend_xdna_run_q4k_q8k_k2560_m9216(
                 std::memcpy(ctx->q4_m9216_buf_q8, q8_blocks.data(), q8_row_bytes);
             }
             GGML_XDNA_DIAG_ONLY(const auto t1 = std::chrono::steady_clock::now();)
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-            ggml_backend_xdna_diagnostic_capture_payload(capture_index, "q8.bin", ctx->q4_m9216_buf_q8, q8_row_bytes);
-#endif
             GGML_XDNA_DIAG_ONLY(ctx->timers.q8_quant_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();)
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-            ggml_backend_xdna_m9216_digest(
-                ctx->q4_m9216_buf_q8, q8_row_bytes, q8_sha);
-#endif
         }
 
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-        if (ctx->q4_control_enabled && capture_index == 8 && persistent_q4 != nullptr) {
-            std::fprintf(stderr, "XDNA_Q4_CONTROL_ONLY_TRANSPORT_BYTES_CHANGED=NO reason=persistent_q4_in_use\n");
-            return false;
-        }
-#endif
         if (persistent_q4 == nullptr) {
             GGML_XDNA_DIAG_ONLY(const auto t0 = std::chrono::steady_clock::now();)
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-            if (trace_ordinal8_target) ggml_backend_xdna_m9216_digest(ctx->q4_m9216_buf_q4, q4_transport_bytes, q4_transport_sha);
-#endif
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-            if (ctx->q4_control_enabled && capture_index == 8) {
-                char snapshot_sha_check[65];
-                char substituted_sha[65];
-                ggml_backend_xdna_m9216_digest(ctx->q4_control_snapshot.get(), q4_transport_bytes, snapshot_sha_check);
-                const uint64_t current_generations[7] = {
-                    ctx->m9216_hw_context_generation, ctx->m9216_kernel_generation,
-                    ctx->m9216_instruction_bo_generation, ctx->m9216_shared_q4_bo_generation,
-                    ctx->m9216_q8_bo_generation, ctx->m9216_output_bo_generation, 0,
-                };
-                const void * current_objects[7] = {
-                    ctx->q4_m9216_hw_context.get(), ctx->q4_m9216_kernel.get(), ctx->q4_m9216_bo_instr.get(),
-                    ctx->q4_m9216_bo_q4.get(), ctx->q4_m9216_bo_q8.get(), ctx->q4_m9216_bo_out.get(), nullptr,
-                };
-                std::fprintf(stderr, "XDNA_Q4_CONTROL_ORIGINAL_ORD8 backend_instance_id=%llu correlation_id=%llu xrt_seq=%llu ordinal=8 node=ffn_up-3 bytes=%zu offset=0 original_sha256=%s q8_sha256=%s instruction_sha256=%s xclbin_identity=%p kernel=%p hw_context=%p instruction_bo=%p shared_q4_bo=%p q8_bo=%p output_bo=%p hw_context_gen=%llu kernel_gen=%llu instruction_bo_gen=%llu shared_q4_bo_gen=%llu q8_bo_gen=%llu output_bo_gen=%llu persistent_q4_bo_gen=0\n",
-                    static_cast<unsigned long long>(ctx->backend_instance_id),
-                    static_cast<unsigned long long>(submission_sequence_id), static_cast<unsigned long long>(trace_sequence_id + 1),
-                    q4_transport_bytes, q4_transport_sha, q8_sha, instruction_sha,
-                    static_cast<const void *>(ctx->q4_m9216_xclbin.get()),
-                    static_cast<void *>(ctx->q4_m9216_kernel.get()), static_cast<void *>(ctx->q4_m9216_hw_context.get()),
-                    static_cast<void *>(ctx->q4_m9216_bo_instr.get()), static_cast<void *>(ctx->q4_m9216_bo_q4.get()),
-                    static_cast<void *>(ctx->q4_m9216_bo_q8.get()), static_cast<void *>(ctx->q4_m9216_bo_out.get()),
-                    static_cast<unsigned long long>(current_generations[0]), static_cast<unsigned long long>(current_generations[1]),
-                    static_cast<unsigned long long>(current_generations[2]), static_cast<unsigned long long>(current_generations[3]),
-                    static_cast<unsigned long long>(current_generations[4]), static_cast<unsigned long long>(current_generations[5]));
-                const bool invariant_gate = ctx->q4_control_snapshot_valid &&
-                    ctx->q4_control_snapshot != nullptr && ctx->q4_control_snapshot_bytes == q4_transport_bytes &&
-                    q4_transport_bytes == 14008320 && std::strcmp(snapshot_sha_check, ctx->q4_control_snapshot_sha256) == 0 &&
-                    ctx->q4_control_source_backend_id == ctx->backend_instance_id &&
-                    ctx->q4_control_source_correlation_id + 1 == submission_sequence_id &&
-                    ctx->q4_control_source_xrt_sequence == trace_sequence_id &&
-                    ctx->q4_control_source_xclbin_identity == ctx->q4_m9216_xclbin.get() &&
-                    current_objects[0] != nullptr && current_objects[1] != nullptr && current_objects[2] != nullptr &&
-                    current_objects[3] != nullptr && current_objects[4] != nullptr && current_objects[5] != nullptr &&
-                    std::memcmp(current_generations, ctx->q4_control_source_generations, sizeof(current_generations)) == 0 &&
-                    std::memcmp(current_objects, ctx->q4_control_source_objects, sizeof(current_objects)) == 0 &&
-                    current_generations[0] == 1 && current_generations[1] == 2 && current_generations[2] == 3 &&
-                    current_generations[3] == 4 && current_generations[4] == 5 && current_generations[5] == 6 && current_generations[6] == 0 &&
-                    std::strcmp(instruction_sha, ctx->q4_control_source_instruction_sha256) == 0 &&
-                    std::strcmp(q8_sha, "680d8fe1d964eea065bc4efd261feaa7798143fef06d2930f6f18ef19e473078") == 0 &&
-                    std::strcmp(instruction_sha, "3e0afc787e75aa706198fdf40f0cc96e5a7f9ed1d900fcdb6dd42e3499bb68d3") == 0 &&
-                    std::strcmp(q4_transport_sha, "2c0e3b517d76ad7619fadf6d345f9e04be0dec1356e9216fa922f237c6ef86f5") == 0 &&
-                    std::strcmp(q4_transport_sha, ctx->q4_control_snapshot_sha256) != 0 &&
-                    persistent_q4 == nullptr && replay_q4_path == nullptr && replay_q8_path == nullptr &&
-                    !ctx->q4_cache.enabled && !ctx->q4_weight_bo_enabled &&
-                    node_name != nullptr && std::strcmp(node_name, "ffn_up-3") == 0 && rows == 9216 && k == 2560 && rhs == 1;
-                if (!invariant_gate) {
-                    std::fprintf(stderr, "XDNA_Q4_CONTROL_ONLY_TRANSPORT_BYTES_CHANGED=NO reason=invariant_gate\n");
-                    std::fprintf(stderr, "XDNA_Q4_CONTROL_ABORT reason=invariant_gate\n");
-                    return false;
-                }
-                std::memcpy(ctx->q4_m9216_buf_q4, ctx->q4_control_snapshot.get(), q4_transport_bytes);
-                ggml_backend_xdna_m9216_digest(ctx->q4_m9216_buf_q4, q4_transport_bytes, substituted_sha);
-                const bool digest_equal = std::strcmp(substituted_sha, ctx->q4_control_snapshot_sha256) == 0;
-                std::fprintf(stderr, "XDNA_Q4_CONTROL_SUBSTITUTED backend_instance_id=%llu correlation_id=%llu xrt_seq=%llu source_ordinal=7 target_ordinal=8 source_sha256=%s substituted_sha256=%s equality=%s bytes=%zu offset=0 q8_sha256=%s instruction_sha256=%s xclbin_identity=%p kernel=%p hw_context=%p instruction_bo=%p shared_q4_bo=%p q8_bo=%p output_bo=%p hw_context_gen=%llu kernel_gen=%llu instruction_bo_gen=%llu shared_q4_bo_gen=%llu q8_bo_gen=%llu output_bo_gen=%llu persistent_q4_bo_gen=0\n",
-                    static_cast<unsigned long long>(ctx->backend_instance_id),
-                    static_cast<unsigned long long>(submission_sequence_id), static_cast<unsigned long long>(trace_sequence_id + 1),
-                    ctx->q4_control_snapshot_sha256, substituted_sha, digest_equal ? "PASS" : "FAIL",
-                    q4_transport_bytes, q8_sha, instruction_sha,
-                    static_cast<const void *>(ctx->q4_m9216_xclbin.get()),
-                    static_cast<void *>(ctx->q4_m9216_kernel.get()), static_cast<void *>(ctx->q4_m9216_hw_context.get()),
-                    static_cast<void *>(ctx->q4_m9216_bo_instr.get()), static_cast<void *>(ctx->q4_m9216_bo_q4.get()),
-                    static_cast<void *>(ctx->q4_m9216_bo_q8.get()), static_cast<void *>(ctx->q4_m9216_bo_out.get()),
-                    static_cast<unsigned long long>(current_generations[0]), static_cast<unsigned long long>(current_generations[1]),
-                    static_cast<unsigned long long>(current_generations[2]), static_cast<unsigned long long>(current_generations[3]),
-                    static_cast<unsigned long long>(current_generations[4]), static_cast<unsigned long long>(current_generations[5]));
-                if (!digest_equal) {
-                    std::fprintf(stderr, "XDNA_Q4_CONTROL_ONLY_TRANSPORT_BYTES_CHANGED=NO reason=post_copy_digest_mismatch\n");
-                    return false;
-                }
-                std::memcpy(q4_transport_sha, substituted_sha, sizeof(q4_transport_sha));
-                std::fprintf(stderr, "XDNA_Q4_CONTROL_ONLY_TRANSPORT_BYTES_CHANGED=YES ordinal=8 correlation_id=%llu xrt_seq=%llu q8_sha256=%s shared_q4_bo_generation=%llu\n",
-                    static_cast<unsigned long long>(submission_sequence_id), static_cast<unsigned long long>(trace_sequence_id + 1),
-                    q8_sha, static_cast<unsigned long long>(ctx->m9216_shared_q4_bo_generation));
-            }
-#endif
             ggml_backend_xdna_sync_host_written_bo(bo_q4, "K=2560 M=9216 q4 transport (HOST_ONLY)");
             GGML_XDNA_DIAG_ONLY(++ctx->q4_to_device;)
             GGML_XDNA_DIAG_ONLY(const auto t1 = std::chrono::steady_clock::now();)
             GGML_XDNA_DIAG_ONLY(ctx->timers.q4_sync_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();)
         }
 
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-        if (std::getenv("GGML_XDNA_BO_FORENSICS") != nullptr) {
-            std::fprintf(stderr, "XDNA_BUFFER_OBJECT BO backend_id=%llu m9216_index=%llu instr_obj=%p instr_addr=0x%llx instr_size=%zu instr_group=%u q4_obj=%p q4_addr=0x%llx q4_size=%zu q4_group=%u q8_obj=%p q8_addr=0x%llx q8_size=%zu q8_group=%u out_obj=%p out_addr=0x%llx out_size=%zu out_group=%u persistent_q4_count=%zu persistent_q4_bytes=%zu\n",
-                static_cast<unsigned long long>(ctx->backend_instance_id), static_cast<unsigned long long>(capture_index),
-                static_cast<void *>(ctx->q4_m9216_bo_instr.get()), static_cast<unsigned long long>(ctx->q4_m9216_bo_instr->address()), instruction_bytes, ctx->q4_m9216_kernel->group_id(1),
-                static_cast<void *>(&bo_q4), static_cast<unsigned long long>(bo_q4.address()), q4_transport_bytes, ctx->q4_m9216_kernel->group_id(3),
-                static_cast<void *>(&bo_q8), static_cast<unsigned long long>(bo_q8.address()), q8_row_bytes, ctx->q4_m9216_kernel->group_id(4),
-                static_cast<void *>(&bo_out), static_cast<unsigned long long>(bo_out.address()), output_bytes, ctx->q4_m9216_kernel->group_id(5),
-                ctx->q4_m9216_weight_bos.size(), ctx->q4_weight_bo_bytes);
-        }
-#endif
         {
             GGML_XDNA_DIAG_ONLY(const auto t0 = std::chrono::steady_clock::now();)
             ggml_backend_xdna_sync_host_written_bo(bo_q8, "K=2560 M=9216 q8 activation (HOST_ONLY)");
@@ -4535,93 +3322,11 @@ static bool ggml_backend_xdna_run_q4k_q8k_k2560_m9216(
             GGML_XDNA_DIAG_ONLY(const auto t1 = std::chrono::steady_clock::now();)
             GGML_XDNA_DIAG_ONLY(ctx->timers.q8_sync_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();)
         }
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-        std::fprintf(stderr, "ggml_xdna: M9216_BOUNDARY_AFTER_Q8_SYNC\n");
-#endif
 
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-        if (causal_selected) {
-            if (node == nullptr) return false;
-            const auto metadata = ggml_backend_xdna_causal_metadata(node, graph_node_index, rows, k, submission_sequence_id, capture_index);
-            if (!ggml_backend_xdna_causal_capture_prepare(causal_sequence_id, metadata, q4_rows, q4_rows_bytes, ctx->q4_m9216_buf_q8, q8_row_bytes)) return false;
-        }
-        if (history_capture) {
-            void * q4_transport = persistent_q4 != nullptr ? persistent_q4->map<void *>() : ctx->q4_m9216_buf_q4;
-            bool semantic_target = false;
-            if (k != 2560 || rhs != 1 ||
-                !ggml_backend_xdna_diagnostic_capture_prepare(ctx, history_id, node_name, rows, k, rhs, 3u,
-                    ctx->q4_m9216_buf_instr, instruction_bytes, q4_transport, q4_transport_bytes,
-                    ctx->q4_m9216_buf_q8, q8_row_bytes, &semantic_target)) {
-                if (!ggml_backend_xdna_diagnostic_capture_session_failed()) ggml_backend_xdna_diagnostic_capture_fail(ctx, history_id, "prepare", "input_validation", "capture input preparation failed");
-                return false;
-            }
-            if (semantic_target) return false;
-        }
-#endif
         constexpr unsigned int opcode = 3;
         {
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-            ++trace_sequence_id;
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-            if (trace_ordinal8_target) {
-                std::fprintf(stderr, "XDNA_TRACE_Q4_TRANSPORT_SHA256 backend_id=%llu ordinal=%llu correlation_id=%llu xrt_seq=%llu node=%s node_index=%d M=9216 K=2560 RHS=1 bo_generation=%llu bytes=%zu offset=0 sha256=%s\n",
-                    static_cast<unsigned long long>(ctx->backend_instance_id), static_cast<unsigned long long>(capture_index),
-                    static_cast<unsigned long long>(submission_sequence_id), static_cast<unsigned long long>(trace_sequence_id), node_name, graph_node_index,
-                    static_cast<unsigned long long>(ctx->m9216_shared_q4_bo_generation), q4_transport_bytes,
-                    q4_transport_sha);
-            }
-#endif
-#endif
-            #if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-            if (std::getenv("GGML_XDNA_XRT_SEQUENCE_TRACE") != nullptr) {
-                std::fprintf(stderr, "XDNA_XRT_SEQUENCE seq=%llu backend_id=%llu BEFORE kernel shape=M9216 node=m9216 opcode=3 K=2560 rhs=1 instr_bytes=%zu instr_count=%u kernel=%p hw_context=%p group_ids=%u,%u,%u,%u persistent_q4=%p q4_bos_initialized=%d\n",
-                    static_cast<unsigned long long>(trace_sequence_id), static_cast<unsigned long long>(ctx->backend_instance_id), instruction_bytes, instruction_count,
-                    static_cast<void *>(ctx->q4_m9216_kernel.get()), static_cast<void *>(ctx->q4_m9216_hw_context.get()),
-                    ctx->q4_m9216_kernel->group_id(1), ctx->q4_m9216_kernel->group_id(3), ctx->q4_m9216_kernel->group_id(4), ctx->q4_m9216_kernel->group_id(5),
-                    static_cast<void *>(persistent_q4), ctx->q4_m9216_bos_initialized ? 1 : 0);
-            }
-#endif
             GGML_XDNA_DIAG_ONLY(auto & timing = ctx->shape_timing[static_cast<size_t>(ggml_backend_xdna_q4_shape::m9216)];)
             GGML_XDNA_DIAG_ONLY(const auto submit_begin = std::chrono::steady_clock::now();)
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-            if (capture_index == 9 && std::getenv("GGML_XDNA_DIAG_RECREATE_M9216_KERNEL_BEFORE_9") != nullptr) {
-                const std::string kernel_name = ctx->q4_m9216_kernel->get_name();
-                ctx->q4_m9216_kernel.reset();
-                ctx->q4_m9216_kernel = std::make_unique<xrt::kernel>(*ctx->q4_m9216_hw_context, kernel_name);
-                ctx->m9216_kernel_generation = ggml_backend_xdna_new_resource_generation(ctx);
-                std::fprintf(stderr, "XDNA_RUN_STATE RECREATE kernel ordinal=9 kernel=%p hw_context=%p group_ids=%u,%u,%u,%u\n", static_cast<void *>(ctx->q4_m9216_kernel.get()), static_cast<void *>(ctx->q4_m9216_hw_context.get()), ctx->q4_m9216_kernel->group_id(1), ctx->q4_m9216_kernel->group_id(3), ctx->q4_m9216_kernel->group_id(4), ctx->q4_m9216_kernel->group_id(5));
-            }
-#endif
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-            history_failure_phase = "submit_record";
-            if (history_capture && !ggml_backend_xdna_diagnostic_capture_submitted(ctx, history_id)) return false;
-            history_failure_phase = "wait";
-#endif
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-            ggml_backend_xdna_m9216_correlation_prepared(
-                submission_sequence_id, capture_index, graph_node_index, node,
-                q4_native_sha, q8_sha, instruction_sha,
-                q4_rows, activations, ctx->q4_m9216_buf_q8,
-                ctx->q4_m9216_kernel.get(), ctx->q4_m9216_hw_context.get(),
-                ctx->q4_m9216_bo_instr.get(), &bo_q4, &bo_q8, &bo_out);
-            if (trace_ordinal8_target) std::fprintf(stderr,
-                "XDNA_TRACE_RESOURCE_GENERATIONS backend_id=%llu ordinal=%llu correlation_id=%llu xrt_seq=%llu node=%s node_index=%d M=9216 K=2560 RHS=1 hw_context_gen=%llu kernel_gen=%llu instruction_bo_gen=%llu shared_q4_bo_gen=%llu q8_bo_gen=%llu output_bo_gen=%llu persistent_q4_bo_gen=%llu persistent_q4=%s command_identity=HOST_CORRELATION_ONLY\n",
-                static_cast<unsigned long long>(ctx->backend_instance_id), static_cast<unsigned long long>(capture_index),
-                static_cast<unsigned long long>(submission_sequence_id), static_cast<unsigned long long>(trace_sequence_id), node_name, graph_node_index,
-                static_cast<unsigned long long>(ctx->m9216_hw_context_generation), static_cast<unsigned long long>(ctx->m9216_kernel_generation),
-                static_cast<unsigned long long>(ctx->m9216_instruction_bo_generation), static_cast<unsigned long long>(ctx->m9216_shared_q4_bo_generation),
-                static_cast<unsigned long long>(ctx->m9216_q8_bo_generation), static_cast<unsigned long long>(ctx->m9216_output_bo_generation),
-                static_cast<unsigned long long>(persistent_q4_generation), persistent_q4 != nullptr ? "used" : "unused");
-#endif
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-            std::fprintf(stderr, "ggml_xdna: M9216_BOUNDARY_BEFORE_KERNEL_CALL\n");
-            if (trace_ordinal8_target) trace_offline_pre = ggml_backend_xdna_log_offline(
-                ctx, "XDNA_TRACE_DEVICE_OFFLINE_PRE_KERNEL", capture_index, submission_sequence_id,
-                trace_sequence_id, node_name, graph_node_index);
-#endif
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-            const uint64_t trace_kernel_start_ns = trace_ordinal8_target ? ggml_backend_xdna_elapsed_ns(ctx) : 0;
-#endif
 #if defined(GGML_XDNA_RUNTIME_TRACE)
             trace_submission_id = trace_node == nullptr
                 ? 0 : ggml_backend_xdna_runtime_trace_next_submission_id();
@@ -4651,169 +3356,24 @@ static bool ggml_backend_xdna_run_q4k_q8k_k2560_m9216(
                 bo_q8,
                 bo_out);
 #endif
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-            if (trace_ordinal8_target) {
-                const uint64_t trace_kernel_end_ns = ggml_backend_xdna_elapsed_ns(ctx);
-                trace_kernel_ns = trace_kernel_end_ns - trace_kernel_start_ns;
-                std::fprintf(stderr, "XDNA_TRACE_TIMING_KERNEL_CALL backend_id=%llu ordinal=%llu correlation_id=%llu xrt_seq=%llu node=%s node_index=%d start_elapsed_ns=%llu end_elapsed_ns=%llu duration_ns=%llu\n",
-                    static_cast<unsigned long long>(ctx->backend_instance_id), static_cast<unsigned long long>(capture_index),
-                    static_cast<unsigned long long>(submission_sequence_id), static_cast<unsigned long long>(trace_sequence_id), node_name, graph_node_index,
-                    static_cast<unsigned long long>(trace_kernel_start_ns), static_cast<unsigned long long>(trace_kernel_end_ns),
-                    static_cast<unsigned long long>(trace_kernel_ns));
-            }
-#endif
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-            ggml_backend_xdna_m9216_correlation_event(
-                submission_sequence_id, "KERNEL_CALL_RETURNED", capture_index, graph_node_index);
-            (void) ggml_backend_xdna_causal_capture_event(causal_sequence_id, "KERNEL_CALL_RETURNED");
-#endif
 #if defined(GGML_XDNA_RUNTIME_TRACE)
             if (trace_node != nullptr) ggml_backend_xdna_runtime_trace_event(*trace_node, trace_submission_id, trace_kernel_name, "m9216", -1, "KERNEL_CALL_RETURNED");
-#endif
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-            std::fprintf(stderr, "ggml_xdna: M9216_BOUNDARY_AFTER_KERNEL_CALL\n");
 #endif
             GGML_XDNA_DIAG_ONLY(const auto submit_end = std::chrono::steady_clock::now();)
             GGML_XDNA_DIAG_ONLY(++ctx->run_constructed;)
             GGML_XDNA_DIAG_ONLY(++ctx->run_live;)
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-            if (std::getenv("GGML_XDNA_RUN_STATE_TRACE") != nullptr) std::fprintf(stderr, "XDNA_RUN_STATE RUN constructed ordinal=%llu node=m9216 run=%p kernel=%p hw_context=%p thread=%zu live=%llu constructed=%llu completed=%llu destroyed=%llu native_handle=UNAVAILABLE\n", static_cast<unsigned long long>(capture_index), static_cast<void *>(&run), static_cast<void *>(ctx->q4_m9216_kernel.get()), static_cast<void *>(ctx->q4_m9216_hw_context.get()), std::hash<std::thread::id>{}(std::this_thread::get_id()), static_cast<unsigned long long>(ctx->run_live), static_cast<unsigned long long>(ctx->run_constructed), static_cast<unsigned long long>(ctx->run_completed), static_cast<unsigned long long>(ctx->run_destroyed));
-#endif
-            #if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-            if (std::getenv("GGML_XDNA_XRT_SEQUENCE_TRACE") != nullptr) {
-                std::fprintf(stderr, "XDNA_XRT_SEQUENCE seq=%llu AFTER kernel run_created shape=M9216 BO instr=%p q4=%p q8=%p out=%p\n", static_cast<unsigned long long>(trace_sequence_id), static_cast<void *>(ctx->q4_m9216_bo_instr.get()), static_cast<void *>(persistent_q4), static_cast<void *>(ctx->q4_m9216_bo_q8.get()), static_cast<void *>(ctx->q4_m9216_bo_out.get()));
-                std::fprintf(stderr, "XDNA_XRT_SEQUENCE seq=%llu BEFORE run.wait()\n", static_cast<unsigned long long>(trace_sequence_id));
-            }
-#endif
             GGML_XDNA_DIAG_ONLY(timing.submit_ms += std::chrono::duration<double, std::milli>(submit_end - submit_begin).count();)
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-            if (std::getenv("GGML_XDNA_RUN_STATE_TRACE") != nullptr) std::fprintf(stderr, "XDNA_RUN_STATE RUN BEFORE_WAIT ordinal=%llu run=%p thread=%zu live=%llu\n", static_cast<unsigned long long>(capture_index), static_cast<void *>(&run), std::hash<std::thread::id>{}(std::this_thread::get_id()), static_cast<unsigned long long>(ctx->run_live));
-#endif
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-            const uint64_t trace_state_start_ns = trace_ordinal8_target ? ggml_backend_xdna_elapsed_ns(ctx) : 0;
-            const ert_cmd_state state_before_wait = run.state();
-            const uint64_t trace_state_end_ns = trace_ordinal8_target ? ggml_backend_xdna_elapsed_ns(ctx) : 0;
-            trace_pre_wait_state = state_before_wait;
-            if (trace_ordinal8_target) {
-                trace_state_query_ns = trace_state_end_ns - trace_state_start_ns;
-                std::fprintf(stderr, "XDNA_TRACE_TIMING_STATE_QUERY backend_id=%llu ordinal=%llu correlation_id=%llu xrt_seq=%llu node=%s node_index=%d start_elapsed_ns=%llu end_elapsed_ns=%llu duration_ns=%llu state=%d:%s\n",
-                    static_cast<unsigned long long>(ctx->backend_instance_id), static_cast<unsigned long long>(capture_index),
-                    static_cast<unsigned long long>(submission_sequence_id), static_cast<unsigned long long>(trace_sequence_id), node_name, graph_node_index,
-                    static_cast<unsigned long long>(trace_state_start_ns), static_cast<unsigned long long>(trace_state_end_ns),
-                    static_cast<unsigned long long>(trace_state_query_ns), static_cast<int>(state_before_wait),
-                    ggml_backend_xdna_ert_cmd_state_name(state_before_wait));
-            }
-            std::fprintf(stderr,
-                "XDNA_CORR id=%llu event=STATE_BEFORE_WAIT ordinal=%llu xrt_seq=%llu m=9216 node=%s node_index=%d state=%d name=%s\n",
-                static_cast<unsigned long long>(submission_sequence_id),
-                static_cast<unsigned long long>(capture_index),
-                static_cast<unsigned long long>(trace_sequence_id),
-                ggml_get_name(node), graph_node_index, static_cast<int>(state_before_wait),
-                ggml_backend_xdna_ert_cmd_state_name(state_before_wait));
-#endif
             GGML_XDNA_DIAG_ONLY(const auto wait_begin = std::chrono::steady_clock::now();)
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-            ggml_backend_xdna_m9216_correlation_event(
-                submission_sequence_id, "WAIT_ENTER", capture_index, graph_node_index);
-            (void) ggml_backend_xdna_causal_capture_event(causal_sequence_id, "WAIT_ENTER");
-#endif
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-            std::fprintf(stderr, "ggml_xdna: M9216_BOUNDARY_BEFORE_WAIT\n");
-#endif
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-            const uint64_t trace_wait_start_ns = trace_ordinal8_target ? ggml_backend_xdna_elapsed_ns(ctx) : 0;
-            ert_cmd_state completion_state;
-            try {
-                completion_state = timed_wait_diag ? ggml_backend_xdna_wait_run(run, std::chrono::milliseconds(1000)) : ggml_backend_xdna_wait_run(run, GGML_XDNA_ERT_WAIT_LIMIT);
-            } catch (const std::exception & e) {
-                const uint64_t end_ns = trace_ordinal8_target ? ggml_backend_xdna_elapsed_ns(ctx) : 0;
-                trace_wait_ns = end_ns - trace_wait_start_ns;
-                if (trace_ordinal8_target) std::fprintf(stderr,
-                    "XDNA_TRACE_TIMING_WAIT backend_id=%llu ordinal=%llu correlation_id=%llu xrt_seq=%llu node=%s node_index=%d start_elapsed_ns=%llu end_elapsed_ns=%llu duration_ns=%llu result=exception category=std_exception error=%s\n",
-                    static_cast<unsigned long long>(ctx->backend_instance_id), static_cast<unsigned long long>(capture_index),
-                    static_cast<unsigned long long>(submission_sequence_id), static_cast<unsigned long long>(trace_sequence_id), node_name, graph_node_index,
-                    static_cast<unsigned long long>(trace_wait_start_ns), static_cast<unsigned long long>(end_ns),
-                    static_cast<unsigned long long>(trace_wait_ns), e.what());
-                throw;
-            } catch (...) {
-                const uint64_t end_ns = trace_ordinal8_target ? ggml_backend_xdna_elapsed_ns(ctx) : 0;
-                trace_wait_ns = end_ns - trace_wait_start_ns;
-                if (trace_ordinal8_target) std::fprintf(stderr,
-                    "XDNA_TRACE_TIMING_WAIT backend_id=%llu ordinal=%llu correlation_id=%llu xrt_seq=%llu node=%s node_index=%d start_elapsed_ns=%llu end_elapsed_ns=%llu duration_ns=%llu result=exception category=unknown\n",
-                    static_cast<unsigned long long>(ctx->backend_instance_id), static_cast<unsigned long long>(capture_index),
-                    static_cast<unsigned long long>(submission_sequence_id), static_cast<unsigned long long>(trace_sequence_id), node_name, graph_node_index,
-                    static_cast<unsigned long long>(trace_wait_start_ns), static_cast<unsigned long long>(end_ns),
-                    static_cast<unsigned long long>(trace_wait_ns));
-                throw;
-            }
-            const uint64_t trace_wait_end_ns = trace_ordinal8_target ? ggml_backend_xdna_elapsed_ns(ctx) : 0;
-            trace_wait_returned_state = completion_state;
-            if (trace_ordinal8_target && completion_state != ERT_CMD_STATE_COMPLETED) {
-                trace_offline_post = ggml_backend_xdna_log_offline(
-                    ctx, "XDNA_TRACE_DEVICE_OFFLINE_POST_WAIT", capture_index, submission_sequence_id,
-                    trace_sequence_id, node_name, graph_node_index);
-            }
-            if (trace_ordinal8_target) {
-                trace_wait_ns = trace_wait_end_ns - trace_wait_start_ns;
-                std::fprintf(stderr, "XDNA_TRACE_TIMING_WAIT backend_id=%llu ordinal=%llu correlation_id=%llu xrt_seq=%llu node=%s node_index=%d start_elapsed_ns=%llu end_elapsed_ns=%llu duration_ns=%llu result=returned state=%d:%s\n",
-                    static_cast<unsigned long long>(ctx->backend_instance_id), static_cast<unsigned long long>(capture_index),
-                    static_cast<unsigned long long>(submission_sequence_id), static_cast<unsigned long long>(trace_sequence_id), node_name, graph_node_index,
-                    static_cast<unsigned long long>(trace_wait_start_ns), static_cast<unsigned long long>(trace_wait_end_ns),
-                    static_cast<unsigned long long>(trace_wait_ns), static_cast<int>(completion_state),
-                    ggml_backend_xdna_ert_cmd_state_name(completion_state));
-            }
-            std::fprintf(stderr,
-                "XDNA_CORR id=%llu event=WAIT_RETURN_STATE ordinal=%llu xrt_seq=%llu m=9216 node=%s node_index=%d state=%d name=%s\n",
-                static_cast<unsigned long long>(submission_sequence_id),
-                static_cast<unsigned long long>(capture_index),
-                static_cast<unsigned long long>(trace_sequence_id),
-                ggml_get_name(node), graph_node_index, static_cast<int>(completion_state),
-                ggml_backend_xdna_ert_cmd_state_name(completion_state));
-            ggml_backend_xdna_m9216_correlation_event(
-                submission_sequence_id, "WAIT_RETURN", capture_index, graph_node_index);
-            (void) ggml_backend_xdna_causal_capture_event(causal_sequence_id, "WAIT_RETURN");
-            if (timed_wait_diag) {
-                std::fprintf(stderr, "XDNA_TIMED_WAIT ordinal=%llu result=%d timeout=%d\n", static_cast<unsigned long long>(capture_index), static_cast<int>(completion_state), completion_state == ERT_CMD_STATE_TIMEOUT ? 1 : 0);
-            }
-#else
 #if defined(GGML_XDNA_RUNTIME_TRACE)
             const ert_cmd_state completion_state = ggml_backend_xdna_runtime_trace_wait(
                 trace_node, trace_submission_id, trace_kernel_name, "m9216", -1, run, GGML_XDNA_ERT_WAIT_LIMIT);
 #else
             const ert_cmd_state completion_state = ggml_backend_xdna_wait_run(run, GGML_XDNA_ERT_WAIT_LIMIT);
 #endif
-#endif
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-            std::fprintf(stderr, "ggml_xdna: M9216_BOUNDARY_AFTER_WAIT\n");
-#endif
-            #if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-            if (std::getenv("GGML_XDNA_XRT_SEQUENCE_TRACE") != nullptr) {
-                std::fprintf(stderr, "XDNA_XRT_SEQUENCE seq=%llu AFTER run.wait()\n", static_cast<unsigned long long>(trace_sequence_id));
-            }
-#endif
             if (completion_state != ERT_CMD_STATE_COMPLETED) {
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-                if (trace_ordinal8_target) {
-                    std::fprintf(stderr, "XDNA_TRACE_TIMING_OUTPUT_SYNC backend_id=%llu ordinal=%llu correlation_id=%llu xrt_seq=%llu node=%s node_index=%d result=not_reached reason=wait_not_COMPLETED\n",
-                        static_cast<unsigned long long>(ctx->backend_instance_id), static_cast<unsigned long long>(capture_index),
-                        static_cast<unsigned long long>(submission_sequence_id), static_cast<unsigned long long>(trace_sequence_id), node_name, graph_node_index);
-                    ggml_backend_xdna_log_correlation(ctx, capture_index, submission_sequence_id, trace_sequence_id,
-                        node_name, graph_node_index, state_before_wait, completion_state, trace_kernel_ns,
-                        trace_state_query_ns, trace_wait_ns, 0, "not_reached", trace_offline_pre,
-                        trace_offline_post, persistent_q4_generation, q4_transport_sha, q8_sha);
-                }
-                GGML_XDNA_DIAG_ONLY(--ctx->run_live;)
-                GGML_XDNA_DIAG_ONLY(++ctx->run_destroyed;)
-                std::fprintf(stderr,
-                    "ggml_xdna: M9216 wait failed id=%llu ordinal=%llu M=9216 K=2560 state=%d name=%s expected=COMPLETED\n",
-                    static_cast<unsigned long long>(submission_sequence_id), static_cast<unsigned long long>(capture_index),
-                    static_cast<int>(completion_state), ggml_backend_xdna_ert_cmd_state_name(completion_state));
-                if (history_capture) ggml_backend_xdna_diagnostic_capture_fail(ctx, history_id, "wait", "wait_incomplete", "XRT wait returned non-COMPLETED state");
-#else
                 std::fprintf(stderr,
                     "ggml_xdna: ggml_backend_xdna_run_q4k_q8k_k2560_m9216 M=9216 K=2560 wait_state=%d expected=%d\n",
                     static_cast<int>(completion_state), static_cast<int>(ERT_CMD_STATE_COMPLETED));
-#endif
                 return false;
             }
             GGML_XDNA_DIAG_ONLY(++ctx->xrt_runs; ++ctx->run_waits;)
@@ -4821,46 +3381,13 @@ static bool ggml_backend_xdna_run_q4k_q8k_k2560_m9216(
             GGML_XDNA_DIAG_ONLY(++ctx->run_completed;)
             GGML_XDNA_DIAG_ONLY(--ctx->run_live;)
             GGML_XDNA_DIAG_ONLY(++ctx->run_destroyed;)
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-            if (std::getenv("GGML_XDNA_RUN_STATE_TRACE") != nullptr) std::fprintf(stderr, "XDNA_RUN_STATE RUN AFTER_WAIT ordinal=%llu run=%p thread=%zu live=%llu completed=%llu destroyed=%llu state=COMPLETED\n", static_cast<unsigned long long>(capture_index), static_cast<void *>(&run), std::hash<std::thread::id>{}(std::this_thread::get_id()), static_cast<unsigned long long>(ctx->run_live), static_cast<unsigned long long>(ctx->run_completed), static_cast<unsigned long long>(ctx->run_destroyed));
-#endif
             GGML_XDNA_DIAG_ONLY(timing.wait_ms += std::chrono::duration<double, std::milli>(wait_end - wait_begin).count();)
             GGML_XDNA_DIAG_ONLY(++timing.ops;)
             GGML_XDNA_DIAG_ONLY(ctx->timers.xrt_submit_wait_ms += std::chrono::duration<double, std::milli>(wait_end - submit_begin).count();)
         }
 
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-        if (std::getenv("GGML_XDNA_RUN_STATE_TRACE") != nullptr) std::fprintf(stderr, "XDNA_RUN_STATE RUN SCOPE_EXIT ordinal=%llu thread=%zu live=%llu completed=%llu destroyed=%llu\n", static_cast<unsigned long long>(capture_index), std::hash<std::thread::id>{}(std::this_thread::get_id()), static_cast<unsigned long long>(ctx->run_live), static_cast<unsigned long long>(ctx->run_completed), static_cast<unsigned long long>(ctx->run_destroyed));
-#endif
         {
             GGML_XDNA_DIAG_ONLY(const auto t0 = std::chrono::steady_clock::now();)
-            #if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-            if (std::getenv("GGML_XDNA_XRT_SEQUENCE_TRACE") != nullptr) {
-                std::fprintf(stderr, "XDNA_XRT_SEQUENCE seq=%llu BEFORE output sync shape=M9216\n", static_cast<unsigned long long>(trace_sequence_id));
-            }
-#endif
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-            history_failure_phase = "output_sync";
-#endif
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-            std::fprintf(stderr, "ggml_xdna: M9216_BOUNDARY_BEFORE_OUTPUT_SYNC\n");
-#endif
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-            const uint64_t trace_output_sync_start_ns = trace_ordinal8_target ? ggml_backend_xdna_elapsed_ns(ctx) : 0;
-#endif
-            #if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-            if (ctx->q4_control_enabled && capture_index == 8) {
-                try {
-                    bo_out.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
-                } catch (const std::exception & e) {
-                    std::fprintf(stderr, "XDNA_Q4_CONTROL_COMPLETED_STOP ordinal=8 output_sync=FAIL result_copy=NOT_REACHED helper_success=NO error=%s\n", e.what());
-                    throw;
-                } catch (...) {
-                    std::fprintf(stderr, "XDNA_Q4_CONTROL_COMPLETED_STOP ordinal=8 output_sync=FAIL result_copy=NOT_REACHED helper_success=NO error=unknown\n");
-                    throw;
-                }
-            } else
-#endif
             {
 #if defined(GGML_XDNA_RUNTIME_TRACE)
                 if (trace_node != nullptr) {
@@ -4878,128 +3405,18 @@ static bool ggml_backend_xdna_run_q4k_q8k_k2560_m9216(
 #endif
                 bo_out.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
             }
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-            if (trace_ordinal8_target) {
-                const uint64_t trace_output_sync_end_ns = ggml_backend_xdna_elapsed_ns(ctx);
-                trace_output_sync_ns = trace_output_sync_end_ns - trace_output_sync_start_ns;
-                std::fprintf(stderr, "XDNA_TRACE_TIMING_OUTPUT_SYNC backend_id=%llu ordinal=%llu correlation_id=%llu xrt_seq=%llu node=%s node_index=%d start_elapsed_ns=%llu end_elapsed_ns=%llu duration_ns=%llu result=returned\n",
-                    static_cast<unsigned long long>(ctx->backend_instance_id), static_cast<unsigned long long>(capture_index),
-                    static_cast<unsigned long long>(submission_sequence_id), static_cast<unsigned long long>(trace_sequence_id), node_name, graph_node_index,
-                    static_cast<unsigned long long>(trace_output_sync_start_ns), static_cast<unsigned long long>(trace_output_sync_end_ns),
-                    static_cast<unsigned long long>(trace_output_sync_ns));
-                ggml_backend_xdna_log_correlation(ctx, capture_index, submission_sequence_id, trace_sequence_id,
-                    node_name, graph_node_index, trace_pre_wait_state, trace_wait_returned_state, trace_kernel_ns,
-                    trace_state_query_ns, trace_wait_ns, trace_output_sync_ns, "returned",
-                    trace_offline_pre, trace_offline_post, persistent_q4_generation, q4_transport_sha, q8_sha);
-            }
-#endif
-            ggml_backend_xdna_m9216_correlation_event(
-                submission_sequence_id, "OUTPUT_SYNC_RETURN", capture_index, graph_node_index);
-            (void) ggml_backend_xdna_causal_capture_event(causal_sequence_id, "OUTPUT_SYNC_RETURN");
-#endif
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-            std::fprintf(stderr, "ggml_xdna: M9216_BOUNDARY_AFTER_OUTPUT_SYNC\n");
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-            if (ctx->q4_control_enabled && capture_index == 8) {
-                ++ctx->output_from_device;
-                ctx->timers.output_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-                std::fprintf(stderr, "XDNA_Q4_CONTROL_COMPLETED_STOP backend_instance_id=%llu ordinal=8 correlation_id=%llu xrt_seq=%llu wait_state=ERT_CMD_STATE_COMPLETED output_sync=success result_copy=NOT_REACHED helper_success=NO downstream=NO\n",
-                    static_cast<unsigned long long>(ctx->backend_instance_id), static_cast<unsigned long long>(submission_sequence_id),
-                    static_cast<unsigned long long>(trace_sequence_id));
-                return false;
-            }
-#endif
-#endif
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-            if (history_capture && !ggml_backend_xdna_diagnostic_capture_completed(ctx, history_id, ctx->q4_m9216_buf_out, output_bytes)) return false;
-#endif
             GGML_XDNA_DIAG_ONLY(++ctx->output_from_device;)
             std::memcpy(result, ctx->q4_m9216_buf_out, output_bytes);
 #if defined(GGML_XDNA_RUNTIME_TRACE)
             if (trace_node != nullptr) ggml_backend_xdna_runtime_trace_event(*trace_node, trace_submission_id, trace_kernel_name, "m9216", -1, "RESULT_COPY_DONE", "ERT_CMD_STATE_COMPLETED");
 #endif
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-            ggml_backend_xdna_m9216_correlation_event(
-                submission_sequence_id, "RESULT_COPY_RETURN", capture_index, graph_node_index);
-            (void) ggml_backend_xdna_causal_capture_event(causal_sequence_id, "RESULT_COPY_RETURN");
-#endif
             GGML_XDNA_DIAG_ONLY(const auto t1 = std::chrono::steady_clock::now();)
-            #if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-            if (std::getenv("GGML_XDNA_XRT_SEQUENCE_TRACE") != nullptr) {
-                std::fprintf(stderr, "XDNA_XRT_SEQUENCE seq=%llu AFTER output sync shape=M9216\n", static_cast<unsigned long long>(trace_sequence_id));
-            }
-#endif
             GGML_XDNA_DIAG_ONLY(ctx->timers.output_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();)
         }
 
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-        std::fprintf(stderr, "ggml_xdna: M9216_BOUNDARY_AFTER_RESULT_COPY\n");
-#endif
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-        if (ctx->q4_control_enabled && capture_index == 7) {
-            const bool capture_preconditions = persistent_q4 == nullptr && replay_q4_path == nullptr &&
-                ctx->q4_m9216_buf_q4 != nullptr && ctx->q4_m9216_bo_q4 != nullptr &&
-                !ctx->q4_cache.enabled && !ctx->q4_weight_bo_enabled &&
-                ctx->q4_control_snapshot != nullptr &&
-                ctx->q4_control_snapshot_bytes == q4_transport_bytes &&
-                q4_transport_bytes == 14008320 && ctx->q4_m9216_xclbin != nullptr;
-            if (!capture_preconditions) {
-                std::fprintf(stderr, "XDNA_Q4_CONTROL_CAPTURE backend_instance_id=%llu ordinal=7 bytes=%zu offset=0 sha256=NOT_CAPTURED shared_q4_bo_generation=%llu correlation_id=%llu xrt_seq=%llu capture_success=0 reason=source_invariants\n",
-                    static_cast<unsigned long long>(ctx->backend_instance_id), q4_transport_bytes,
-                    static_cast<unsigned long long>(ctx->m9216_shared_q4_bo_generation),
-                    static_cast<unsigned long long>(submission_sequence_id), static_cast<unsigned long long>(trace_sequence_id));
-                std::fprintf(stderr, "XDNA_Q4_CONTROL_ONLY_TRANSPORT_BYTES_CHANGED=NO reason=source_invariants\n");
-                return false;
-            }
-            std::memcpy(ctx->q4_control_snapshot.get(), ctx->q4_m9216_buf_q4, q4_transport_bytes);
-            ggml_backend_xdna_m9216_digest(ctx->q4_control_snapshot.get(), q4_transport_bytes,
-                ctx->q4_control_snapshot_sha256);
-            ctx->q4_control_source_backend_id = ctx->backend_instance_id;
-            ctx->q4_control_source_correlation_id = submission_sequence_id;
-            ctx->q4_control_source_xrt_sequence = trace_sequence_id;
-            ctx->q4_control_source_generations[0] = ctx->m9216_hw_context_generation;
-            ctx->q4_control_source_generations[1] = ctx->m9216_kernel_generation;
-            ctx->q4_control_source_generations[2] = ctx->m9216_instruction_bo_generation;
-            ctx->q4_control_source_generations[3] = ctx->m9216_shared_q4_bo_generation;
-            ctx->q4_control_source_generations[4] = ctx->m9216_q8_bo_generation;
-            ctx->q4_control_source_generations[5] = ctx->m9216_output_bo_generation;
-            ctx->q4_control_source_generations[6] = 0;
-            ctx->q4_control_source_objects[0] = ctx->q4_m9216_hw_context.get();
-            ctx->q4_control_source_objects[1] = ctx->q4_m9216_kernel.get();
-            ctx->q4_control_source_objects[2] = ctx->q4_m9216_bo_instr.get();
-            ctx->q4_control_source_objects[3] = ctx->q4_m9216_bo_q4.get();
-            ctx->q4_control_source_objects[4] = ctx->q4_m9216_bo_q8.get();
-            ctx->q4_control_source_objects[5] = ctx->q4_m9216_bo_out.get();
-            ctx->q4_control_source_objects[6] = nullptr;
-            std::memcpy(ctx->q4_control_source_instruction_sha256, instruction_sha, sizeof(instruction_sha));
-            ctx->q4_control_source_xclbin_identity = ctx->q4_m9216_xclbin.get();
-            ctx->q4_control_snapshot_valid = true;
-            std::fprintf(stderr, "XDNA_Q4_CONTROL_CAPTURE backend_instance_id=%llu ordinal=7 node=ffn_gate-3 bytes=%zu offset=0 sha256=%s q8_sha256=%s instruction_sha256=%s xclbin_identity=%p kernel=%p hw_context=%p instruction_bo=%p shared_q4_bo=%p q8_bo=%p output_bo=%p hw_context_gen=%llu kernel_gen=%llu instruction_bo_gen=%llu shared_q4_bo_gen=%llu q8_bo_gen=%llu output_bo_gen=%llu persistent_q4_bo_gen=0 correlation_id=%llu xrt_seq=%llu capture_success=1\n",
-                static_cast<unsigned long long>(ctx->backend_instance_id), q4_transport_bytes,
-                ctx->q4_control_snapshot_sha256, q8_sha, instruction_sha,
-                static_cast<const void *>(ctx->q4_control_source_xclbin_identity),
-                static_cast<void *>(ctx->q4_m9216_kernel.get()), static_cast<void *>(ctx->q4_m9216_hw_context.get()),
-                static_cast<void *>(ctx->q4_m9216_bo_instr.get()), static_cast<void *>(ctx->q4_m9216_bo_q4.get()),
-                static_cast<void *>(ctx->q4_m9216_bo_q8.get()), static_cast<void *>(ctx->q4_m9216_bo_out.get()),
-                static_cast<unsigned long long>(ctx->m9216_hw_context_generation), static_cast<unsigned long long>(ctx->m9216_kernel_generation),
-                static_cast<unsigned long long>(ctx->m9216_instruction_bo_generation), static_cast<unsigned long long>(ctx->m9216_shared_q4_bo_generation),
-                static_cast<unsigned long long>(ctx->m9216_q8_bo_generation), static_cast<unsigned long long>(ctx->m9216_output_bo_generation),
-                static_cast<unsigned long long>(submission_sequence_id), static_cast<unsigned long long>(trace_sequence_id));
-            if (std::strcmp(q8_sha, "680d8fe1d964eea065bc4efd261feaa7798143fef06d2930f6f18ef19e473078") != 0 ||
-                std::strcmp(instruction_sha, "3e0afc787e75aa706198fdf40f0cc96e5a7f9ed1d900fcdb6dd42e3499bb68d3") != 0) {
-                std::fprintf(stderr, "XDNA_Q4_CONTROL_ONLY_TRANSPORT_BYTES_CHANGED=NO reason=ordinal7_q8_or_instruction_mismatch\n");
-                std::fprintf(stderr, "XDNA_Q4_CONTROL_ABORT reason=ordinal7_q8_or_instruction_mismatch\n");
-                return false;
-            }
-        }
-#endif
         return true;
     }
     catch (const std::exception & e) {
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-        if (history_capture) ggml_backend_xdna_diagnostic_capture_fail(ctx, history_id, history_failure_phase, "submission_or_recording", e.what());
-#endif
         std::fprintf(
             stderr,
             "ggml_xdna: M=9216 multi-row execution failed: %s\n",
@@ -5007,9 +3424,6 @@ static bool ggml_backend_xdna_run_q4k_q8k_k2560_m9216(
         return false;
     }
     catch (...) {
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-        if (history_capture) ggml_backend_xdna_diagnostic_capture_fail(ctx, history_id, history_failure_phase, "submission_or_recording", "unknown captured submission failure");
-#endif
         std::fprintf(
             stderr,
             "ggml_xdna: M=9216 multi-row execution failed: unknown error\n");
@@ -5384,6 +3798,151 @@ static ggml_guid_t ggml_backend_xdna_guid(void) {
     return &guid;
 }
 
+static bool ggml_backend_xdna_init_bf16_gate_up_kernel(
+        ggml_backend_xdna_backend_context * ctx, const std::string & path,
+        const std::vector<char> & loaded_bytes) {
+    if (ctx == nullptr || ctx->device_context == nullptr || ctx->device_context->xrt_device == nullptr ||
+        ctx->device_context->q4_shared == nullptr || ctx->q4_m9216_kernel == nullptr ||
+        ctx->q4_artifact_profile != ggml_xdna::q4_artifact_profile::prefetch_r2_gate_up) {
+        std::fprintf(stderr, "ggml_xdna: BF16 Gate/Up XRT context is unavailable or incompatible\n");
+        return false;
+    }
+    auto resources = ctx->device_context->q4_shared;
+    std::string normalized_path;
+    std::lock_guard<std::mutex> lock(resources->resource_mutex);
+    auto fail = [&](const char * message) {
+        resources->gate_up_bf16_failure_latched = true;
+        resources->gate_up_bf16_failure_message = message != nullptr ? message : "unknown BF16 Gate/Up XRT resource failure";
+        std::fprintf(stderr, "ggml_xdna: BF16 Gate/Up initialization failed: %s\n", resources->gate_up_bf16_failure_message.c_str());
+        return false;
+    };
+    if (resources->gate_up_bf16_failure_latched) {
+        std::fprintf(stderr, "ggml_xdna: BF16 Gate/Up initialization failed: %s\n", resources->gate_up_bf16_failure_message.c_str());
+        return false;
+    }
+    try {
+        normalized_path = std::filesystem::absolute(path).lexically_normal().string();
+        if (resources->gate_up_bf16_hw_context != nullptr) {
+            if (resources->gate_up_bf16_xclbin == nullptr ||
+                resources->gate_up_bf16_path != normalized_path ||
+                resources->gate_up_bf16_sha256 != ggml_xdna::BF16_GATE_UP_XCLBIN_SHA256 ||
+                resources->gate_up_bf16_registration_count != 1 ||
+                resources->gate_up_bf16_registered_uuid != resources->gate_up_bf16_uuid ||
+                resources->gate_up_bf16_xclbin->get_uuid().to_string() != resources->gate_up_bf16_uuid ||
+                resources->gate_up_bf16_hw_context->get_xclbin_uuid().to_string() != resources->gate_up_bf16_uuid) {
+                return fail("cached BF16 XCLBIN/registration/context identity mismatch");
+            }
+        } else {
+            if (resources->gate_up_bf16_registration_count != 0 || !resources->gate_up_bf16_registered_uuid.empty()) {
+                return fail("BF16 XCLBIN registration state is incomplete");
+            }
+            auto xclbin = std::make_shared<xrt::xclbin>(loaded_bytes);
+            const std::string xclbin_uuid = xclbin->get_uuid().to_string();
+            const auto kernels = xclbin->get_kernels();
+            const auto kernel = std::find_if(kernels.begin(), kernels.end(), [&](const xrt::xclbin::kernel & candidate) {
+                return candidate.get_name().rfind(ctx->kernel_name, 0) == 0;
+            });
+            if (kernel == kernels.end()) return fail("MLIR_AIE kernel missing from pinned BF16 XCLBIN");
+            const xrt::uuid registered_uuid = ctx->device_context->xrt_device->register_xclbin(*xclbin);
+            if (registered_uuid.to_string() != xclbin_uuid) return fail("registered BF16 XCLBIN UUID mismatch");
+            auto hw_context = std::make_shared<xrt::hw_context>(*ctx->device_context->xrt_device, registered_uuid);
+            if (hw_context->get_xclbin_uuid().to_string() != xclbin_uuid) return fail("BF16 hardware context UUID mismatch");
+            resources->gate_up_bf16_path = normalized_path;
+            resources->gate_up_bf16_sha256 = ggml_xdna::BF16_GATE_UP_XCLBIN_SHA256;
+            resources->gate_up_bf16_uuid = xclbin_uuid;
+            resources->gate_up_bf16_registered_uuid = registered_uuid.to_string();
+            resources->gate_up_bf16_xclbin = std::move(xclbin);
+            resources->gate_up_bf16_hw_context = std::move(hw_context);
+            resources->gate_up_bf16_registration_count = 1;
+        }
+        const auto kernels = resources->gate_up_bf16_xclbin->get_kernels();
+        const auto kernel_info = std::find_if(kernels.begin(), kernels.end(), [&](const xrt::xclbin::kernel & candidate) {
+            return candidate.get_name().rfind(ctx->kernel_name, 0) == 0;
+        });
+        if (kernel_info == kernels.end()) return fail("MLIR_AIE kernel missing from pinned BF16 XCLBIN");
+        const std::string resolved_name = kernel_info->get_name();
+        auto kernel = std::make_unique<xrt::kernel>(*resources->gate_up_bf16_hw_context, resolved_name);
+        const auto * fp32_artifacts = ggml_xdna::q4_artifacts(ctx->q4_artifact_profile);
+        const char * fp32_sha256 = fp32_artifacts != nullptr ? fp32_artifacts->xclbin_sha256 : "UNAVAILABLE";
+        const std::string fp32_context_uuid = ctx->q4_m9216_hw_context != nullptr
+            ? ctx->q4_m9216_hw_context->get_xclbin_uuid().to_string() : "UNAVAILABLE";
+        const std::string bf16_context_uuid = resources->gate_up_bf16_hw_context->get_xclbin_uuid().to_string();
+        std::string fp32_cu_name = "UNAVAILABLE";
+        if (ctx->q4_m9216_xclbin != nullptr) {
+            const auto fp32_kernels = ctx->q4_m9216_xclbin->get_kernels();
+            const auto fp32_info = std::find_if(fp32_kernels.begin(), fp32_kernels.end(), [&](const xrt::xclbin::kernel & candidate) {
+                return candidate.get_name() == ctx->q4_m9216_kernel->get_name();
+            });
+            if (fp32_info != fp32_kernels.end()) {
+                const auto fp32_cus = fp32_info->get_cus();
+                if (!fp32_cus.empty()) fp32_cu_name = fp32_cus.front().get_name();
+            }
+        }
+        const auto bf16_cus = kernel_info->get_cus();
+        const std::string bf16_cu_name = bf16_cus.empty() ? "UNAVAILABLE" : bf16_cus.front().get_name();
+        constexpr int group_args[] = {1, 3, 4, 5};
+        constexpr const char * group_names[] = {"instr", "bo0", "bo1", "bo2"};
+        constexpr const char * group_types[] = {"char *", "void*", "void*", "void*"};
+        constexpr const char * group_memories[] = {"SRAM", "HOST", "HOST", "HOST"};
+        const auto fp32_kernels = ctx->q4_m9216_xclbin->get_kernels();
+        const auto fp32_info = std::find_if(fp32_kernels.begin(), fp32_kernels.end(), [&](const xrt::xclbin::kernel & candidate) {
+            return candidate.get_name() == ctx->q4_m9216_kernel->get_name();
+        });
+        if (fp32_info == fp32_kernels.end() || fp32_info->get_cus().empty() || bf16_cus.empty())
+            return fail("Gate/Up ABI validation could not resolve each XCLBIN compute unit");
+        if (resolved_name != "MLIR_AIE" || fp32_info->get_name() != "MLIR_AIE")
+            return fail("Gate/Up ABI validation resolved an unexpected kernel identity");
+        if (resources->gate_up_bf16_uuid != "4a6f2f6c-727d-a8a2-fbba-3ade9bbbb015" ||
+            ctx->q4_m9216_xclbin->get_uuid().to_string() != "596794a6-74b7-8dcc-49b9-587105189b60")
+            return fail("Gate/Up ABI validation XCLBIN UUID does not match pinned image");
+        for (int arg_index : group_args) {
+            const size_t i = static_cast<size_t>(std::find(std::begin(group_args), std::end(group_args), arg_index) - std::begin(group_args));
+            for (const auto & image : {std::pair<const char *, const xrt::xclbin::kernel *>{"FP32", &*fp32_info},
+                                      {"BF16", &*kernel_info}}) {
+                const auto arg = image.second->get_arg(arg_index);
+                const auto memories = arg.get_mems();
+                if (arg.get_index() != static_cast<size_t>(arg_index) || arg.get_name() != group_names[i] ||
+                    arg.get_host_type() != group_types[i] || memories.size() != 1 ||
+                    memories.front().get_tag() != group_memories[i]) {
+                    std::fprintf(stderr, "XDNA_GATE_UP_GROUP_ABI image=%s arg_index=%d name=%s expected_name=%s expected_type=%s expected_memory=%s status=METADATA_FAIL phase=PRE_BO_ALLOCATION\n",
+                        image.first, arg_index, arg.get_name().c_str(), group_names[i], group_types[i], group_memories[i]);
+                    return fail("Gate/Up per-context argument metadata/connectivity ABI mismatch");
+                }
+                int group = -1;
+                try { group = (image.first[0] == 'F' ? *ctx->q4_m9216_kernel : *kernel).group_id(arg_index); }
+                catch (const std::exception & e) {
+                    std::fprintf(stderr, "XDNA_GATE_UP_GROUP_ABI image=%s arg_index=%d status=QUERY_EXCEPTION phase=PRE_BO_ALLOCATION error=%s\n", image.first, arg_index, e.what());
+                    throw;
+                }
+                if (group < 0) return fail("Gate/Up per-context group query returned an unresolved group");
+                std::fprintf(stderr, "XDNA_GATE_UP_GROUP_ABI image=%s arg_index=%d meaning=%s group=%d kernel=%s cu=%s context_uuid=%s status=PASS phase=PRE_BO_ALLOCATION\n",
+                    image.first, arg_index, group_names[i], group, image.second->get_name().c_str(),
+                    image.second->get_cus().front().get_name().c_str(),
+                    image.first[0] == 'F' ? fp32_context_uuid.c_str() : bf16_context_uuid.c_str());
+            }
+        }
+        std::fprintf(stderr, "XDNA_GATE_UP_GROUP_ABI_CHECK status=PASS policy=FAIL_CLOSED comparison=PER_CONTEXT_METADATA_AND_GROUP_RESOLUTION phase=PRE_BO_ALLOCATION\n");
+        ctx->gate_up_bf16_xclbin = resources->gate_up_bf16_xclbin;
+        ctx->gate_up_bf16_hw_context = resources->gate_up_bf16_hw_context;
+        ctx->gate_up_bf16_kernel = std::move(kernel);
+        ctx->gate_up_bf16_xclbin_path = resources->gate_up_bf16_path;
+        ctx->gate_up_bf16_xclbin_sha256 = resources->gate_up_bf16_sha256;
+        const auto * artifacts = ggml_xdna::q4_artifacts(ctx->q4_artifact_profile);
+        std::fprintf(stderr,
+            "XDNA_GATE_UP_VARIANT_LOADED variant=bf16 xclbin_path=%s xclbin_sha256=%s xclbin_bytes=%zu kernel=%s "
+            "streams_m1024=%s streams_m4096=%s streams_m8192=%s streams_m9216=%s streams_gate_up_m9216=%s "
+            "gate_up_shape=M9216,K2560,rhs=1 abi_memory_groups=PASS\n",
+            ctx->gate_up_bf16_xclbin_path.c_str(), ctx->gate_up_bf16_xclbin_sha256.c_str(), loaded_bytes.size(), resolved_name.c_str(),
+            artifacts->instruction_sha256[0], artifacts->instruction_sha256[1], artifacts->instruction_sha256[2],
+            artifacts->instruction_sha256[3], artifacts->instruction_sha256[4]);
+        return true;
+    } catch (const std::exception & e) {
+        return fail(e.what());
+    } catch (...) {
+        return fail("unknown exception while registering BF16 Gate/Up XCLBIN");
+    }
+}
+
 static bool
 ggml_backend_xdna_init_q4k_q8k_k2560_m9216(
         ggml_backend_xdna_backend_context * ctx,
@@ -5506,12 +4065,6 @@ ggml_backend_xdna_init_q4k_q8k_k2560_m9216(
             std::fprintf(stderr, "ggml_xdna: M=9216 kernel identity differs from primary Q4 kernel\n");
             return false;
         }
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-        ctx->m9216_hw_context_generation = ggml_backend_xdna_new_resource_generation(ctx);
-#endif
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-        ctx->m9216_kernel_generation = ggml_backend_xdna_new_resource_generation(ctx);
-#endif
 
         ctx->q4_m9216_available =
             true;
@@ -5554,15 +4107,39 @@ static ggml_backend_t ggml_backend_xdna_device_init(
     ggml_backend_xdna_context * device_ctx =
         ggml_backend_xdna_get_context(dev);
 
-    if (device_ctx == nullptr || device_ctx->xrt_device == nullptr ||
-        device_ctx->q4_shared == nullptr) {
-        return nullptr;
+#if defined(GGML_XDNA_TASK352_ONE_SHOT)
+    const bool task352_mode = params != nullptr && std::strcmp(params, "task352-atomic-ffn-q4-one-shot") == 0;
+#else
+    const bool task352_mode = false;
+#endif
+    const char * offline_env = std::getenv("GGML_XDNA_OFFLINE_SCHEDULER_PREFLIGHT");
+    const bool offline_preflight = offline_env != nullptr && std::strcmp(offline_env, "1") == 0;
+    if (device_ctx == nullptr || device_ctx->xrt_session == nullptr || device_ctx->q4_shared == nullptr) return nullptr;
+    if (offline_preflight) {
+        ggml_backend_xdna_atomic_ffn_config config;
+        if (!ggml_backend_xdna_atomic_ffn_preflight(device_ctx, &config)) {
+        (void) config;
+            std::fprintf(stderr, "TASK369_OFFLINE_PREFLIGHT_BACKEND status=FAIL reason=artifact_preflight_failed xrt_open_attempts=0\n");
+            return nullptr;
+        }
+        std::fprintf(stderr, "TASK370_FFN_STREAMS_RESOLVED q4=%s q6=%s xclbin=%s xrt_opens=0 submissions=0\n",
+            config.q4_instructions.c_str(), config.q6_instructions.c_str(), config.xclbin.c_str());
+        std::lock_guard<std::mutex> lock(device_ctx->q4_shared->state_mutex);
+        if (device_ctx->active_backend_count != 0) return nullptr;
+        auto * backend_ctx = new ggml_backend_xdna_backend_context;
+        backend_ctx->device_context = device_ctx;
+        backend_ctx->kernel_profile = ggml_backend_xdna_kernel_profile::q4k_q8k_k2560;
+        backend_ctx->device_profile_registered = true;
+        backend_ctx->task369_offline_scheduler_preflight = true;
+        device_ctx->task369_offline_scheduler_preflight = true;
+        device_ctx->active_profile = ggml_backend_xdna_kernel_profile::q4k_q8k_k2560;
+        device_ctx->active_q4_artifact_profile = ggml_xdna::q4_artifact_profile::canonical;
+        device_ctx->q4_m9216_available = true;
+        ++device_ctx->active_backend_count;
+        std::fprintf(stderr, "TASK369_OFFLINE_PREFLIGHT_BACKEND status=PASS xrt_open_attempts=0 npu_submissions=0\n");
+        return new ggml_backend{ggml_backend_xdna_guid(), ggml_backend_xdna_i, dev, backend_ctx};
     }
     std::lock_guard<std::mutex> device_state_lock(device_ctx->q4_shared->state_mutex);
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-    const bool host_preflight_host_only =
-        std::getenv("GGML_XDNA_DIAG_A7H2_HOST_PREFLIGHT_ONLY") != nullptr;
-#endif
 
     const char * resolved_params = params;
 
@@ -5579,6 +4156,20 @@ static ggml_backend_t ggml_backend_xdna_device_init(
             resolved_params = env_params;
         }
     }
+#if defined(GGML_XDNA_TASK352_ONE_SHOT)
+    if (task352_mode) {
+        ggml_backend_xdna_atomic_ffn_config config;
+        if (!device_ctx->task352_authorized || device_ctx->active_backend_count != 0 ||
+            !ggml_backend_xdna_atomic_ffn_preflight(device_ctx, &config)) return nullptr;
+        auto * backend_ctx = new ggml_backend_xdna_backend_context;
+        backend_ctx->device_context = device_ctx;
+        backend_ctx->kernel_profile = ggml_backend_xdna_kernel_profile::none;
+        device_ctx->active_profile = ggml_backend_xdna_kernel_profile::none;
+        ++device_ctx->active_backend_count;
+        backend_ctx->device_profile_registered = true;
+        return new ggml_backend{ggml_backend_xdna_guid(), ggml_backend_xdna_i, dev, backend_ctx};
+    }
+#endif
 
     ggml_backend_xdna_kernel_profile requested_profile =
         ggml_backend_xdna_kernel_profile::none;
@@ -5589,13 +4180,36 @@ static ggml_backend_t ggml_backend_xdna_device_init(
             resolved_params,
             &requested_profile,
             &xclbin_path)) {
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-        if (host_preflight_host_only) {
-            ggml_backend_xdna_log_host_only_stop(false, "backend_params_parse_failed");
-        }
-#endif
         return nullptr;
     }
+#if defined(GGML_XDNA_TASK370_PHYSICAL_AUTH)
+    if (device_ctx->task370_authorized) {
+        ggml_backend_xdna_atomic_ffn_config config;
+        if (device_ctx->active_backend_count != 0 ||
+            !ggml_backend_xdna_atomic_ffn_preflight(device_ctx, &config) ||
+            requested_profile != ggml_backend_xdna_kernel_profile::q4k_q8k_k2560 ||
+            config.xclbin != xclbin_path || resolved_params == nullptr ||
+            device_ctx->xrt_session->device_open_attempts.load() != 0 ||
+            device_ctx->xrt_session->submissions.load() != 0) return nullptr;
+        const std::string expected_params =
+            std::string("profile=q4k_q8k_k2560;") + config.xclbin;
+        if (expected_params != resolved_params) return nullptr;
+        auto * backend_ctx = new ggml_backend_xdna_backend_context;
+        backend_ctx->device_context = device_ctx;
+        backend_ctx->kernel_profile = requested_profile;
+        backend_ctx->xclbin_path = config.xclbin;
+        backend_ctx->q4_artifact_profile = ggml_xdna::q4_artifact_profile::canonical;
+        backend_ctx->device_profile_registered = true;
+        device_ctx->active_profile = requested_profile;
+        device_ctx->active_q4_artifact_profile = ggml_xdna::q4_artifact_profile::canonical;
+        ++device_ctx->active_backend_count;
+        std::fprintf(stderr, "TASK370_FFN_STREAMS_RESOLVED q4=%s q6=%s xclbin=%s xrt_opens=0 submissions=0\n",
+            config.q4_instructions.c_str(), config.q6_instructions.c_str(), config.xclbin.c_str());
+        return new ggml_backend{ggml_backend_xdna_guid(), ggml_backend_xdna_i, dev, backend_ctx};
+    }
+#endif
+    if (!task352_mode && !device_ctx->xrt_session->open_device(nullptr)) return nullptr;
+    if (!task352_mode) device_ctx->xrt_device = device_ctx->xrt_session->device.get();
     ggml_xdna::q4_artifact_profile requested_q4_profile =
         ggml_xdna::q4_artifact_profile::canonical;
     const char * q4_profile_env = std::getenv("GGML_XDNA_Q4_PROFILE");
@@ -5609,46 +4223,24 @@ static ggml_backend_t ggml_backend_xdna_device_init(
         std::fprintf(stderr, "ggml_xdna: GGML_XDNA_Q4_PROFILE applies only to profile=q4k_q8k_k2560\n");
         return nullptr;
     }
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-    bool profile_preflight_passed = false;
-    const char * profile_failure_reason = nullptr;
-    const char * q4_control = std::getenv("GGML_XDNA_DIAG_Q4_ORD7_AT_ORD8");
-    const bool q4_control_requested = q4_control != nullptr && std::strcmp(q4_control, "1") == 0;
-    if (q4_control_requested || host_preflight_host_only) {
-        if (host_preflight_host_only) {
-            try {
-                profile_preflight_passed = ggml_backend_xdna_profile_preflight(
-                    resolved_params, requested_profile, requested_q4_profile, xclbin_path, host_preflight_host_only, &profile_failure_reason);
-            } catch (const std::exception &) {
-                ggml_backend_xdna_log_host_only_stop(false, "profile_preflight_exception");
-                return nullptr;
-            } catch (...) {
-                ggml_backend_xdna_log_host_only_stop(false, "profile_preflight_unknown_exception");
-                return nullptr;
-            }
-        } else {
-            profile_preflight_passed = ggml_backend_xdna_profile_preflight(
-                resolved_params, requested_profile, requested_q4_profile, xclbin_path, host_preflight_host_only, &profile_failure_reason);
-        }
-        if (host_preflight_host_only) {
-            ggml_backend_xdna_log_host_only_stop(
-                profile_preflight_passed, profile_failure_reason);
-            return nullptr;
-        }
-        if (!profile_preflight_passed) return nullptr;
-    }
-#endif
-
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-    if (!ggml_backend_xdna_diagnostic_capture_validate_profile(requested_profile)) {
-        std::fprintf(stderr, "ggml_xdna: XDNA capture requires the q4k_q8k_k2560 profile; backend init rejected\n");
+    const char * gate_up_variant_env = std::getenv("GGML_XDNA_GATE_UP_VARIANT");
+    const char * gate_up_bf16_xclbin_path = std::getenv("GGML_XDNA_GATE_UP_BF16_XCLBIN");
+    const char * gate_up_selection_error = nullptr;
+    ggml_xdna::gate_up_variant requested_gate_up_variant = ggml_xdna::gate_up_variant::fp32;
+    if (!ggml_xdna::resolve_gate_up_variant(gate_up_variant_env, gate_up_bf16_xclbin_path,
+            requested_q4_profile, &requested_gate_up_variant, &gate_up_selection_error)) {
+        std::fprintf(stderr, "ggml_xdna: explicit Gate/Up variant rejected: %s\n", gate_up_selection_error);
         return nullptr;
     }
-#endif
+    if (requested_gate_up_variant == ggml_xdna::gate_up_variant::bf16) {
+        const char * fusion_env = std::getenv("GGML_XDNA_GATE_UP_FUSION");
+        if (fusion_env == nullptr || std::strcmp(fusion_env, "1") != 0) {
+            std::fprintf(stderr, "ggml_xdna: BF16 Gate/Up requires GGML_XDNA_GATE_UP_FUSION=1; refusing FP32 fallback\n");
+            return nullptr;
+        }
+    }
+
     if (device_ctx->active_backend_count != 0 && device_ctx->active_profile != requested_profile) {
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-        ggml_backend_xdna_diagnostic_capture_fail_if_requested();
-#endif
         std::fprintf(
             stderr,
             "ggml_xdna: cannot initialize profile '%s'; "
@@ -5670,26 +4262,17 @@ static ggml_backend_t ggml_backend_xdna_device_init(
 
     auto * backend_ctx =
         new ggml_backend_xdna_backend_context;
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-    backend_ctx->backend_instance_id = ggml_backend_xdna_next_instance_id++;
-#endif
 
     backend_ctx->device_context = device_ctx;
     backend_ctx->kernel_profile = requested_profile;
     backend_ctx->q4_artifact_profile = requested_q4_profile;
+    backend_ctx->gate_up_selected_variant = requested_gate_up_variant;
 
     if (requested_profile == ggml_backend_xdna_kernel_profile::q4k_q8k_k2560) {
         const auto * artifacts = ggml_xdna::q4_artifacts(requested_q4_profile);
         std::fprintf(stderr, "XDNA_Q4_ARTIFACT_PROFILE name=%s xclbin_sha256=%s\n",
             artifacts->name, artifacts->xclbin_sha256);
     }
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-    if (profile_preflight_passed) {
-        // Keep the preflighted control armed so later gate removal fails closed.
-        backend_ctx->q4_control_gate_checked = true;
-        backend_ctx->q4_control_enabled = true;
-    }
-#endif
     if (requested_profile !=
         ggml_backend_xdna_kernel_profile::none) {
         const char * runtime_xclbin =
@@ -5700,13 +4283,6 @@ static ggml_backend_t ggml_backend_xdna_device_init(
             runtime_xclbin != nullptr && runtime_xclbin[0] != '\0'
                 ? runtime_xclbin
                 : xclbin_path;
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-        if (!ggml_backend_xdna_diagnostic_capture_initialize(backend_ctx)) {
-            std::fprintf(stderr, "ggml_xdna: invalid or non-fresh XDNA capture directory/metadata\n");
-            delete backend_ctx;
-            return nullptr;
-        }
-#endif
 
         if (!ggml_backend_xdna_validate_kernel_profile(
                 backend_ctx)) {
@@ -5784,6 +4360,28 @@ static ggml_backend_t ggml_backend_xdna_device_init(
                 return nullptr;
             }
         }
+        if (backend_ctx->gate_up_selected_variant == ggml_xdna::gate_up_variant::bf16) {
+            std::vector<char> bf16_xclbin_bytes;
+            const char * artifact_error = nullptr;
+            if (!ggml_xdna::read_verified_bf16_gate_up_xclbin(gate_up_bf16_xclbin_path, &bf16_xclbin_bytes, &artifact_error)) {
+                std::fprintf(stderr, "ggml_xdna: explicit BF16 Gate/Up artifact rejected: %s\n", artifact_error);
+                delete backend_ctx;
+                return nullptr;
+            }
+            if (!ggml_backend_xdna_init_bf16_gate_up_kernel(backend_ctx, gate_up_bf16_xclbin_path, bf16_xclbin_bytes)) {
+                delete backend_ctx;
+                return nullptr;
+            }
+        } else {
+            std::fprintf(stderr,
+                "XDNA_GATE_UP_VARIANT_SELECTED variant=fp32 xclbin_path=%s xclbin_sha256=%s kernel=%s gate_up_shape=M9216,K2560,rhs=1\n",
+                backend_ctx->q4_m9216_xclbin_path.c_str(), ggml_xdna::q4_artifacts(requested_q4_profile)->xclbin_sha256,
+                backend_ctx->kernel_name.c_str());
+        }
+        std::fprintf(stderr,
+            "XDNA_Q4_STREAMS_VALIDATED profile=%s m1024_sha256=%s m4096_sha256=%s m8192_sha256=%s m9216_sha256=%s gate_up_m9216_sha256=%s\n",
+            selected_artifacts->name, selected_artifacts->instruction_sha256[0], selected_artifacts->instruction_sha256[1],
+            selected_artifacts->instruction_sha256[2], selected_artifacts->instruction_sha256[3], selected_artifacts->instruction_sha256[4]);
     }
     if (requested_profile ==
             ggml_backend_xdna_kernel_profile::q4k_q8k_k2560) {
@@ -5792,11 +4390,6 @@ static ggml_backend_t ggml_backend_xdna_device_init(
         device_ctx->q4_m4096_available = backend_ctx->q4_m4096.available;
         device_ctx->q4_m8192_available = backend_ctx->q4_m8192.available;
     }
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-    if (std::getenv("GGML_XDNA_INSTANCE_TRACE") != nullptr) {
-        std::fprintf(stderr, "XDNA_BACKEND_INSTANCE RESOURCES backend_id=%llu primary_xclbin=%p primary_hw=%p primary_kernel=%p M1024_hw=%p M1024_kernel=%p M4096_hw=%p M4096_kernel=%p M8192_hw=%p M8192_kernel=%p M9216_hw=%p M9216_kernel=%p\n", static_cast<unsigned long long>(backend_ctx->backend_instance_id), static_cast<void *>(backend_ctx->xclbin.get()), static_cast<void *>(backend_ctx->hw_context.get()), static_cast<void *>(backend_ctx->kernel.get()), static_cast<void *>(backend_ctx->q4_m1024.hw_context.get()), static_cast<void *>(backend_ctx->q4_m1024.kernel.get()), static_cast<void *>(backend_ctx->q4_m4096.hw_context.get()), static_cast<void *>(backend_ctx->q4_m4096.kernel.get()), static_cast<void *>(backend_ctx->q4_m8192.hw_context.get()), static_cast<void *>(backend_ctx->q4_m8192.kernel.get()), static_cast<void *>(backend_ctx->q4_m9216_hw_context.get()), static_cast<void *>(backend_ctx->q4_m9216_kernel.get()));
-    }
-#endif
     if (device_ctx->active_backend_count == 0) {
         device_ctx->active_profile = requested_profile;
         if (requested_profile == ggml_backend_xdna_kernel_profile::q4k_q8k_k2560) {
@@ -5807,11 +4400,6 @@ static ggml_backend_t ggml_backend_xdna_device_init(
     ++device_ctx->active_backend_count;
     backend_ctx->device_profile_registered = true;
 
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-    if (std::getenv("GGML_XDNA_INSTANCE_TRACE") != nullptr) {
-        std::fprintf(stderr, "XDNA_BACKEND_INSTANCE INIT backend_id=%llu backend_ptr=%p device_ctx=%p xrt_device=%p active_backend_count=%zu profile=%s\n", static_cast<unsigned long long>(backend_ctx->backend_instance_id), static_cast<void *>(backend_ctx), static_cast<void *>(device_ctx), static_cast<void *>(device_ctx->xrt_device.get()), device_ctx->active_backend_count, ggml_backend_xdna_kernel_profile_name(requested_profile));
-    }
-#endif
     std::fprintf(
         stderr,
         "ggml_xdna: backend profile '%s' registered "
@@ -5826,16 +4414,164 @@ static ggml_backend_t ggml_backend_xdna_device_init(
         /* .device  = */ dev,
         /* .context = */ backend_ctx,
     };
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-    ggml_backend_xdna_diagnostic_capture_mark_initialized(backend_ctx);
-#endif
     return backend;
+}
+
+// ---------------------------------------------------------------- buffer type
+// Opt-in: without GGML_XDNA_BO_BUFT this returns the CPU buffer type, so the default path is
+// byte-for-byte what it was. With it, memory is owned by an xrt::bo and is_host is false, which
+// is what makes llama.cpp place the operations here.
+struct ggml_backend_xdna_bo_context {
+    std::shared_ptr<xrt::bo> bo;
+    void * mapped = nullptr;
+    size_t size = 0;
+};
+
+static bool ggml_backend_xdna_bo_buft_enabled() {
+    return std::getenv("GGML_XDNA_BO_BUFT") != nullptr;
+}
+
+// Live BO accounting: the driver limit was never measured, so it is counted rather than assumed.
+static std::atomic<long long> xdna_live_bos{0};
+static std::atomic<long long> xdna_live_bo_bytes{0};
+
+static void ggml_backend_xdna_bo_free(ggml_backend_buffer_t buffer) {
+    auto * ctx = static_cast<ggml_backend_xdna_bo_context *>(buffer->context);
+    if (ctx != nullptr) {
+        --xdna_live_bos;
+        xdna_live_bo_bytes -= static_cast<long long>(ctx->size);
+    }
+    delete ctx;
+}
+static void * ggml_backend_xdna_bo_base(ggml_backend_buffer_t buffer) {
+    return static_cast<ggml_backend_xdna_bo_context *>(buffer->context)->mapped;
+}
+static size_t ggml_backend_xdna_bo_offset(const ggml_backend_xdna_bo_context * ctx, const void * data) {
+    return static_cast<const uint8_t *>(data) - static_cast<const uint8_t *>(ctx->mapped);
+}
+static void ggml_backend_xdna_bo_set(ggml_backend_buffer_t buffer, ggml_tensor * tensor,
+                                     const void * data, size_t offset, size_t size) {
+    auto * ctx = static_cast<ggml_backend_xdna_bo_context *>(buffer->context);
+    const size_t off = ggml_backend_xdna_bo_offset(ctx, tensor->data) + offset;
+    std::memcpy(static_cast<uint8_t *>(ctx->mapped) + off, data, size);
+    ctx->bo->sync(XCL_BO_SYNC_BO_TO_DEVICE, size, off);
+}
+static void ggml_backend_xdna_bo_get(ggml_backend_buffer_t buffer, const ggml_tensor * tensor,
+                                     void * data, size_t offset, size_t size) {
+    auto * ctx = static_cast<ggml_backend_xdna_bo_context *>(buffer->context);
+    const size_t off = ggml_backend_xdna_bo_offset(ctx, tensor->data) + offset;
+    ctx->bo->sync(XCL_BO_SYNC_BO_FROM_DEVICE, size, off);
+    std::memcpy(data, static_cast<const uint8_t *>(ctx->mapped) + off, size);
+}
+static void ggml_backend_xdna_bo_memset(ggml_backend_buffer_t buffer, ggml_tensor * tensor,
+                                        uint8_t value, size_t offset, size_t size) {
+    auto * ctx = static_cast<ggml_backend_xdna_bo_context *>(buffer->context);
+    const size_t off = ggml_backend_xdna_bo_offset(ctx, tensor->data) + offset;
+    std::memset(static_cast<uint8_t *>(ctx->mapped) + off, value, size);
+    ctx->bo->sync(XCL_BO_SYNC_BO_TO_DEVICE, size, off);
+}
+static void ggml_backend_xdna_bo_clear(ggml_backend_buffer_t buffer, uint8_t value) {
+    auto * ctx = static_cast<ggml_backend_xdna_bo_context *>(buffer->context);
+    std::memset(ctx->mapped, value, ctx->size);
+    ctx->bo->sync(XCL_BO_SYNC_BO_TO_DEVICE, ctx->size, 0);
+}
+
+// __func__ is used to recognise our own buffers without depending on the buft pointer.
+static bool ggml_backend_xdna_bo_cpy(ggml_backend_buffer_t buffer, const ggml_tensor * src,
+                                     ggml_tensor * dst) {
+    if (!ggml_is_contiguous(src) || !ggml_is_contiguous(dst)) {
+        return false;   // ggml falls back to get_tensor + temporary + set_tensor
+    }
+    const size_t nbytes = ggml_nbytes(src);
+    auto * dctx = static_cast<ggml_backend_xdna_bo_context *>(buffer->context);
+    const bool dst_is_ours = dst->buffer == buffer && dctx != nullptr && dctx->mapped != nullptr;
+    const bool src_is_ours = src->buffer != nullptr && src->buffer->iface.cpy_tensor == ggml_backend_xdna_bo_cpy;
+    if (src_is_ours && ggml_backend_buffer_is_host(dst->buffer)) {
+        auto * sctx = static_cast<ggml_backend_xdna_bo_context *>(src->buffer->context);
+        const size_t soff = ggml_backend_xdna_bo_offset(sctx, src->data);
+        sctx->bo->sync(XCL_BO_SYNC_BO_FROM_DEVICE, nbytes, soff);
+        std::memcpy(dst->data, static_cast<const uint8_t *>(sctx->mapped) + soff, nbytes);
+        return true;
+    }
+    if (ggml_backend_buffer_is_host(src->buffer) && dst_is_ours) {
+        const size_t doff = ggml_backend_xdna_bo_offset(dctx, dst->data);
+        std::memcpy(static_cast<uint8_t *>(dctx->mapped) + doff, src->data, nbytes);
+        dctx->bo->sync(XCL_BO_SYNC_BO_TO_DEVICE, nbytes, doff);
+        return true;
+    }
+    if (src_is_ours && dst_is_ours) {
+        auto * sctx = static_cast<ggml_backend_xdna_bo_context *>(src->buffer->context);
+        const size_t soff = ggml_backend_xdna_bo_offset(sctx, src->data);
+        const size_t doff = ggml_backend_xdna_bo_offset(dctx, dst->data);
+        sctx->bo->sync(XCL_BO_SYNC_BO_FROM_DEVICE, nbytes, soff);
+        std::memcpy(static_cast<uint8_t *>(dctx->mapped) + doff,
+                    static_cast<const uint8_t *>(sctx->mapped) + soff, nbytes);
+        dctx->bo->sync(XCL_BO_SYNC_BO_TO_DEVICE, nbytes, doff);
+        return true;
+    }
+    return false;
+}
+
+static const char * ggml_backend_xdna_buft_name(ggml_backend_buffer_type_t b) { (void) b; return "AIE2_XRT"; }
+static size_t ggml_backend_xdna_buft_align(ggml_backend_buffer_type_t b) {
+    (void) b;
+    // 4096 so that every tensor->data - base offset is page-aligned, which is what
+    // xrt::bo(parent, bytes, offset) needs for the per-tensor sub-buffers. The padding cost is
+    // ~300 tensors x 2 KB = 600 KB against a 3.02 GiB peak.
+    return 4096;
+}
+static bool ggml_backend_xdna_buft_is_host(ggml_backend_buffer_type_t b) { (void) b; return false; }
+static bool ggml_backend_xdna_cpu_buft_is_host(ggml_backend_buffer_type_t b) {
+    (void) b; return true;
+}
+
+static ggml_backend_buffer_t ggml_backend_xdna_buft_alloc(ggml_backend_buffer_type_t buft, size_t size) {
+    auto * dctx = static_cast<ggml_backend_xdna_context *>(buft->context);
+    if (dctx == nullptr || dctx->shared_ctx == nullptr) return nullptr;
+    try {
+        auto * ctx = new ggml_backend_xdna_bo_context();
+        ctx->size = size;
+        // Same construction as the proven dispatch path: the device overload with the group id
+        // read live from the kernel. Constructed directly, not through make_shared.
+        xrt::bo bo(*dctx->xrt_device, size, XRT_BO_FLAGS_HOST_ONLY,
+                   static_cast<uint32_t>(dctx->shared_group));
+        ctx->bo = std::make_shared<xrt::bo>(std::move(bo));
+        ctx->mapped = ctx->bo->map<void *>();
+        if (ctx->mapped == nullptr) { delete ctx; return nullptr; }
+        ++xdna_live_bos;
+        xdna_live_bo_bytes += static_cast<long long>(size);
+        if (std::getenv("GGML_XDNA_CENSUS") != nullptr) {
+            std::fprintf(stderr, "XDNA_BO alloc size=%zu live=%lld bytes=%lld\n", size,
+                         static_cast<long long>(xdna_live_bos),
+                         static_cast<long long>(xdna_live_bo_bytes));
+        }
+        static const ggml_backend_buffer_i iface = {
+            ggml_backend_xdna_bo_free, ggml_backend_xdna_bo_base, nullptr,
+            ggml_backend_xdna_bo_memset, ggml_backend_xdna_bo_set, ggml_backend_xdna_bo_get,
+            nullptr, nullptr, ggml_backend_xdna_bo_cpy, ggml_backend_xdna_bo_clear, nullptr,
+        };
+        return ggml_backend_buffer_init(buft, iface, ctx, size);
+    } catch (const std::exception & e) {
+        std::fprintf(stderr, "ggml_xdna: BO allocation of %zu B failed: %s\n", size, e.what());
+        return nullptr;
+    }
 }
 
 static ggml_backend_buffer_type_t ggml_backend_xdna_device_get_buffer_type(
         ggml_backend_dev_t dev) {
-    (void) dev;
-    return ggml_backend_cpu_buffer_type();
+    auto * dctx = ggml_backend_xdna_get_context(dev);
+    // The type must be reachable by name before the kernel is initialised: --override-tensor
+    // resolves the name while arguments are parsed. Readiness is checked in alloc, not here.
+    if (!ggml_backend_xdna_bo_buft_enabled() || dctx == nullptr) {
+        return ggml_backend_cpu_buffer_type();
+    }
+    static ggml_backend_buffer_type buft = {
+        { ggml_backend_xdna_buft_name, ggml_backend_xdna_buft_alloc,
+          ggml_backend_xdna_buft_align, nullptr, nullptr, ggml_backend_xdna_buft_is_host },
+        dev, nullptr,
+    };
+    buft.context = static_cast<void *>(dctx);
+    return &buft;
 }
 
 static ggml_backend_buffer_t ggml_backend_xdna_device_buffer_from_host_ptr(
@@ -5863,40 +4599,60 @@ static bool ggml_backend_xdna_device_supports_op(
         return false;
     }
 
-    if (op == nullptr ||
-        op->op != GGML_OP_MUL_MAT ||
-        op->src[0] == nullptr ||
-        op->src[1] == nullptr) {
-        return false;
+    if (op == nullptr) return false;
+
+    if (ggml_backend_xdna_bo_buft_enabled()) {
+        if (std::getenv("GGML_XDNA_CENSUS") != nullptr && op->op == GGML_OP_MUL_MAT &&
+            op->src[0] != nullptr && op->src[1] != nullptr) {
+            static std::set<std::string> so_seen;
+            char k1[384];
+            std::snprintf(k1, sizeof(k1), "%s <- %s type=%d K=%lld M=%lld N=%lld buf=%s",
+                          op->name != nullptr ? op->name : "(unnamed)",
+                          op->src[0]->name != nullptr ? op->src[0]->name : "(unnamed)",
+                          static_cast<int>(op->src[0]->type),
+                          static_cast<long long>(op->src[0]->ne[0]),
+                          static_cast<long long>(op->src[0]->ne[1]),
+                          static_cast<long long>(op->src[1]->ne[1]),
+                          op->src[0]->buffer != nullptr
+                              ? ggml_backend_buffer_name(op->src[0]->buffer) : "(none)");
+            if (so_seen.insert(k1).second) {
+                std::fprintf(stderr, "XDNA_SO_CENSUS %s\n", k1);
+            }
+        }
+        // Everything is claimed. The loop sends the matmuls our kernel owns to the NPU and every
+        // other node to the CPU delegate, which runs in place on the mapped BO. Claiming only the
+        // matmul would abort in ggml-backend.cpp the moment the buffer is not host-visible.
+        switch (op->op) {
+            case GGML_OP_MUL_MAT: case GGML_OP_NONE: case GGML_OP_RESHAPE: case GGML_OP_VIEW:
+            case GGML_OP_PERMUTE: case GGML_OP_TRANSPOSE: case GGML_OP_CONT: case GGML_OP_ADD:
+            case GGML_OP_MUL: case GGML_OP_SCALE: case GGML_OP_RMS_NORM: case GGML_OP_ROPE:
+            case GGML_OP_SOFT_MAX: case GGML_OP_GET_ROWS: case GGML_OP_SET_ROWS: case GGML_OP_CPY:
+            case GGML_OP_SQR: case GGML_OP_SQRT: case GGML_OP_DIV:
+                return true;
+            default:
+                break;
+        }
     }
+
+    // Our kernel: Q8_0 x Q8_G64 at the shape blk.32's gate and up have. Admitted only
+    // when the role is loaded, so an unarmed backend keeps falling back to the CPU.
+    if (op->op == GGML_OP_MUL_MAT && op->src[0] != nullptr && op->src[1] != nullptr &&
+        op->src[0]->type == GGML_TYPE_Q8_0 &&
+        op->src[0]->ne[0] == 2560 && op->src[0]->ne[1] == 9216 &&
+        op->src[1]->ne[0] == 2560 && op->src[1]->ne[1] == 1 &&
+        op->type == GGML_TYPE_F32) {
+        // Deliberately not gated on role.available: init_kernel runs after the scheduler's
+        // first supports_op query, so requiring it made every query answer false and the
+        // node was never placed. The dispatch branch handles a missing role explicitly.
+        (void) dev;
+        return true;
+    }
+    if (op->op != GGML_OP_MUL_MAT || op->src[0] == nullptr || op->src[1] == nullptr) return false;
 
     const struct ggml_tensor * src0 = op->src[0];
     const struct ggml_tensor * src1 = op->src[1];
 
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-    const bool trace_eligibility = std::getenv("GGML_XDNA_ELIGIBILITY_TRACE") != nullptr;
-    auto trace_candidate = [&](const char * reason) {
-        if (!trace_eligibility) {
-            return;
-        }
-        auto tensor_info = [](const ggml_tensor * t) {
-            if (t == nullptr) {
-                return std::string("null");
-            }
-            const char * buft = t->buffer != nullptr ? ggml_backend_buft_name(ggml_backend_buffer_get_type(t->buffer)) : "none";
-            const bool host = t->buffer != nullptr && ggml_backend_buft_is_host(ggml_backend_buffer_get_type(t->buffer));
-            char text[512];
-            std::snprintf(text, sizeof(text), "%s ne=[%lld,%lld,%lld,%lld] nb=[%zu,%zu,%zu,%zu] contig=%d host=%d buft=%s",
-                    ggml_type_name(t->type), (long long) t->ne[0], (long long) t->ne[1], (long long) t->ne[2], (long long) t->ne[3],
-                    t->nb[0], t->nb[1], t->nb[2], t->nb[3], ggml_is_contiguous(t) ? 1 : 0, host ? 1 : 0, buft);
-            return std::string(text);
-        };
-        std::fprintf(stderr, "ggml_xdna: eligibility op=%s name=%s reason=%s src0={%s} src1={%s} dst={%s}\n",
-                ggml_op_name(op->op), ggml_get_name(op), reason, tensor_info(src0).c_str(), tensor_info(src1).c_str(), tensor_info(op).c_str());
-    };
-#else
 #define trace_candidate(reason) ((void) 0)
-#endif
     switch (device_ctx->active_profile) {
         case ggml_backend_xdna_kernel_profile::none:
             // Plain-path/direct-probe mode intentionally does not
@@ -5953,7 +4709,9 @@ static bool ggml_backend_xdna_device_supports_op(
                 reason = "R05_K_NOT_2560";
             } else if (src1->ne[1] != 1) {
                 reason = "R06_RHS_COLS_NOT_1";
-            } else if (!artifact_available || (m != 1024 && m != 4096 && m != 8192 && m != 9216)) {
+    } else if (m == 9216) {
+                reason = "R13_FFN_SUBGRAPH_REQUIRES_ATOMIC_SCHEDULER_OWNERSHIP";
+    } else if (!artifact_available || !ggml_xdna_ffn::scheduler_allows_q4_matvec(m)) {
                 reason = "R07_M_NOT_WHITELISTED";
             } else if (src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[0] != k || src1->ne[2] != 1 || src1->ne[3] != 1 || op->ne[0] != m || op->ne[1] != 1 || op->ne[2] != 1 || op->ne[3] != 1) {
                 reason = "R12_OTHER_SHAPE";
@@ -6009,15 +4767,6 @@ static bool ggml_backend_xdna_device_offload_op(
         ggml_backend_dev_t dev,
         const struct ggml_tensor * op) {
     const bool supported = ggml_backend_xdna_device_supports_op(dev, op);
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-    if (std::getenv("GGML_XDNA_ELIGIBILITY_TRACE") != nullptr && op != nullptr && op->op == GGML_OP_MUL_MAT) {
-        std::fprintf(stderr, "ggml_xdna: offload_decision name=%s result=%d src0_buft=%s src1_buft=%s dst_buft=%s\n",
-                ggml_get_name(op), supported ? 1 : 0,
-                op->src[0] != nullptr && op->src[0]->buffer != nullptr ? ggml_backend_buft_name(ggml_backend_buffer_get_type(op->src[0]->buffer)) : "none",
-                op->src[1] != nullptr && op->src[1]->buffer != nullptr ? ggml_backend_buft_name(ggml_backend_buffer_get_type(op->src[1]->buffer)) : "none",
-                op->buffer != nullptr ? ggml_backend_buft_name(ggml_backend_buffer_get_type(op->buffer)) : "none");
-    }
-#endif
     return supported;
 }
 
@@ -6026,7 +4775,11 @@ static bool ggml_backend_xdna_device_supports_buft(
         ggml_backend_buffer_type_t buft) {
     (void) dev;
 
-    return buft != nullptr && ggml_backend_buft_is_host(buft);
+    if (buft == nullptr) return false;
+    // Host memory is accepted because those tensors are placed here too, and our own BO-backed
+    // type must be accepted or the scheduler aborts on the buft it just assigned to this device.
+    if (ggml_backend_buft_is_host(buft)) return true;
+    return buft == ggml_backend_xdna_device_get_buffer_type(dev);
 }
 
 static const struct ggml_backend_device_i ggml_backend_xdna_device_i = {
@@ -6063,13 +4816,7 @@ static size_t ggml_backend_xdna_reg_get_device_count(ggml_backend_reg_t reg) {
     const auto * ctx =
         static_cast<ggml_backend_xdna_context *>(device->context);
 
-    if (ctx->xrt_device == nullptr) return 0;
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-    if (ctx->stop_after_xrt_module_preflight) return 0;
-#endif
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-    if (ctx->identity_gate_failed) return 0;
-#endif
+    if (ctx->xrt_session == nullptr) return 0;
     return 1;
 }
 
@@ -6083,19 +4830,153 @@ static ggml_backend_dev_t ggml_backend_xdna_reg_get_device(
     return static_cast<ggml_backend_device *>(reg->context);
 }
 
+#if defined(GGML_XDNA_TASK352_ONE_SHOT)
+static bool ggml_backend_xdna_task352_authorize_once(ggml_backend_reg_t reg, const char * claim_sha256) {
+    if (reg == nullptr || reg->context == nullptr || claim_sha256 == nullptr || std::strlen(claim_sha256) != 64) return false;
+    for (size_t i = 0; i < 64; ++i) {
+        const char c = claim_sha256[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+    }
+    auto * device = static_cast<ggml_backend_device *>(reg->context);
+    auto * ctx = device == nullptr ? nullptr : static_cast<ggml_backend_xdna_context *>(device->context);
+    ggml_backend_xdna_atomic_ffn_config config;
+    if (ctx == nullptr || ctx->xrt_session == nullptr || ctx->task352_authorization_consumed ||
+        !ggml_backend_xdna_atomic_ffn_preflight(ctx, &config)) return false;
+    ctx->xrt_session->submission_limit = 1;
+    ctx->task352_claim_sha256 = claim_sha256;
+    ctx->task352_authorization_consumed = true;
+    ctx->task352_authorized = true;
+    return true;
+}
+#endif
+#if defined(GGML_XDNA_TASK370_PHYSICAL_AUTH)
+static bool ggml_backend_xdna_task370_authorize_once(ggml_backend_reg_t reg, const char * claim_sha256) {
+    if (reg == nullptr || reg->context == nullptr || claim_sha256 == nullptr || std::strlen(claim_sha256) != 64) return false;
+    for (size_t i = 0; i < 64; ++i) {
+        const char c = claim_sha256[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+    }
+    auto * device = static_cast<ggml_backend_device *>(reg->context);
+    auto * ctx = device == nullptr ? nullptr : static_cast<ggml_backend_xdna_context *>(device->context);
+    ggml_backend_xdna_atomic_ffn_config config;
+    if (ctx == nullptr || ctx->xrt_session == nullptr || ctx->task370_authorization_consumed ||
+        ctx->active_backend_count != 0 || ctx->xrt_session->device_open_attempts.load() != 0 ||
+        ctx->xrt_session->submissions.load() != 0 || !ggml_backend_xdna_atomic_ffn_preflight(ctx, &config) ||
+        !ctx->xrt_session->configure_submission_limit(16)) return false;
+    ctx->task370_claim_sha256 = claim_sha256;
+    ctx->task370_authorization_consumed = true;
+    ctx->task370_authorized = true;
+    return true;
+}
+#if defined(GGML_XDNA_TASK370_PHYSICAL_AUTH)
+static bool ggml_backend_xdna_task370_authorize_q6_once(ggml_backend_reg_t reg, const char * claim_sha256, const ggml_tensor * atomic_node) {
+    if (reg == nullptr || reg->context == nullptr || claim_sha256 == nullptr || std::strlen(claim_sha256) != 64 || atomic_node == nullptr) return false;
+    for (size_t i = 0; i < 64; ++i) { const char c = claim_sha256[i]; if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false; }
+    ggml_xdna_ffn::graph_match match;
+    if (!ggml_xdna_ffn::atomic_node_info(atomic_node, &match) || match.selected != ggml_xdna_ffn::mode::q6 || atomic_node->ne[0] != 2560 || atomic_node->ne[1] != 1) return false;
+    auto * device = static_cast<ggml_backend_device *>(reg->context);
+    auto * ctx = device == nullptr ? nullptr : static_cast<ggml_backend_xdna_context *>(device->context);
+    ggml_backend_xdna_atomic_ffn_config config;
+    if (ctx == nullptr || ctx->xrt_session == nullptr || ctx->task370_authorization_consumed || ctx->active_backend_count != 0 ||
+        ctx->xrt_session->device_open_attempts.load() != 0 || ctx->xrt_session->submissions.load() != 0 ||
+        !ggml_backend_xdna_atomic_ffn_preflight(ctx, &config) || !ctx->xrt_session->configure_submission_limit(1)) return false;
+    ctx->task370_claim_sha256 = claim_sha256; ctx->task370_authorization_consumed = true; ctx->task370_authorized = true; ctx->task370_q6_profile = true;
+    return true;
+}
+#endif
+
+static bool ggml_backend_xdna_task370_session_stats(ggml_backend_reg_t reg, uint32_t * opens, uint32_t * submissions,
+        uint32_t * limit, uint32_t * completed, uint32_t * failed, int * last_ert_state, uint64_t * submit_wait_ns) {
+    if (reg == nullptr || reg->context == nullptr || !opens || !submissions || !limit || !completed || !failed || !last_ert_state || !submit_wait_ns) return false;
+    auto * device = static_cast<ggml_backend_device *>(reg->context);
+    auto * ctx = device == nullptr ? nullptr : static_cast<ggml_backend_xdna_context *>(device->context);
+    if (ctx == nullptr || ctx->xrt_session == nullptr) return false;
+    auto * session = ctx->xrt_session.get();
+    *opens = session->device_open_attempts.load(std::memory_order_relaxed);
+    *submissions = session->submissions.load(std::memory_order_relaxed);
+    *limit = session->submission_limit.load(std::memory_order_relaxed);
+    *completed = session->completed_runs.load(std::memory_order_relaxed);
+    *failed = session->failed_runs.load(std::memory_order_relaxed);
+    *last_ert_state = session->last_ert_state.load(std::memory_order_relaxed);
+    *submit_wait_ns = session->submit_wait_ns_total.load(std::memory_order_relaxed);
+    return true;
+}
+#if defined(GGML_XDNA_TASK370_HOST_TEST)
+static bool ggml_backend_xdna_task370_host_test_claim_submission(ggml_backend_reg_t reg) {
+    if (reg == nullptr || reg->context == nullptr) return false;
+    auto * device = static_cast<ggml_backend_device *>(reg->context);
+    auto * ctx = device == nullptr ? nullptr : static_cast<ggml_backend_xdna_context *>(device->context);
+    return ctx != nullptr && ctx->task370_authorized && ctx->xrt_session != nullptr &&
+        ctx->xrt_session->device_open_attempts.load(std::memory_order_relaxed) == 0 &&
+        ctx->xrt_session->claim_submission();
+}
+#endif
+#endif
+#if defined(GGML_XDNA_TASK352_ONE_SHOT)
+static bool ggml_backend_xdna_task352_session_counts(ggml_backend_reg_t reg, uint32_t * opens, uint32_t * submits) {
+    if (reg == nullptr || reg->context == nullptr || opens == nullptr || submits == nullptr) return false;
+    auto * device = static_cast<ggml_backend_device *>(reg->context);
+    auto * ctx = device == nullptr ? nullptr : static_cast<ggml_backend_xdna_context *>(device->context);
+    if (ctx == nullptr || ctx->xrt_session == nullptr) return false;
+    *opens = ctx->xrt_session->device_open_attempts.load(std::memory_order_relaxed);
+    *submits = ctx->xrt_session->submissions.load(std::memory_order_relaxed);
+    return true;
+}
+#endif
+
+static const char * ggml_backend_xdna_ffn_scheduler_reason(ggml_backend_reg_t reg, const ggml_tensor * node) {
+    // The atomic FFN route was removed from this backend: it had no working execution path in
+    // llama.cpp and its node type can no longer be created (the graph hook is gone). Kept as a
+    // stub because the scheduler-trace and submission-budget selftests still call it.
+    (void) reg;
+    (void) node;
+    return "atomic_route_removed";
+}
+
+static bool ggml_backend_xdna_configure_submission_limit(ggml_backend_reg_t reg, uint32_t limit) {
+    if (reg == nullptr || reg->context == nullptr) return false;
+    auto * device = static_cast<ggml_backend_device *>(reg->context);
+    auto * ctx = device == nullptr ? nullptr : static_cast<ggml_backend_xdna_context *>(device->context);
+    return ctx != nullptr && ctx->xrt_session != nullptr && ctx->active_backend_count > 0 &&
+        ctx->active_profile == ggml_backend_xdna_kernel_profile::q4k_q8k_k2560 &&
+        ctx->q4_m9216_available && ctx->xrt_session->configure_submission_limit(limit);
+}
+static bool ggml_backend_xdna_scheduler_preflight_state(
+        ggml_backend_reg_t reg, uint32_t * opens, uint32_t * submissions, uint32_t * limit) {
+    if (reg == nullptr || reg->context == nullptr || opens == nullptr || submissions == nullptr || limit == nullptr) return false;
+    auto * device = static_cast<ggml_backend_device *>(reg->context);
+    auto * ctx = device == nullptr ? nullptr : static_cast<ggml_backend_xdna_context *>(device->context);
+    if (ctx == nullptr || ctx->xrt_session == nullptr) return false;
+    *opens = ctx->xrt_session->device_open_attempts.load(std::memory_order_relaxed);
+    *submissions = ctx->xrt_session->submissions.load(std::memory_order_relaxed);
+    *limit = ctx->xrt_session->submission_limit.load(std::memory_order_relaxed);
+    return ctx->task369_offline_scheduler_preflight;
+}
+
+
 static void * ggml_backend_xdna_reg_get_proc_address(
         ggml_backend_reg_t reg,
         const char * name) {
     (void) reg;
 
-#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
-    const char * q4_control_value = std::getenv("GGML_XDNA_DIAG_Q4_ORD7_AT_ORD8");
-    if (q4_control_value != nullptr && std::strcmp(q4_control_value, "1") == 0) {
-        if (reg == nullptr || reg->context == nullptr) return nullptr;
-        const auto * device = static_cast<ggml_backend_device *>(reg->context);
-        const auto * ctx = device == nullptr ? nullptr :
-            static_cast<ggml_backend_xdna_context *>(device->context);
-        if (ctx == nullptr || ctx->identity_gate_failed) return nullptr;
+#if defined(GGML_XDNA_TASK370_PHYSICAL_AUTH)
+    if (name != nullptr && std::strcmp(name, "ggml_backend_xdna_task370_authorize_once") == 0) {
+        return (void *) ggml_backend_xdna_task370_authorize_once;
+    }
+#endif
+#if defined(GGML_XDNA_TASK370_HOST_TEST)
+    if (name != nullptr && std::strcmp(name, "ggml_backend_xdna_task370_host_test_claim_submission") == 0) {
+        return (void *) ggml_backend_xdna_task370_host_test_claim_submission;
+    }
+#endif
+#if defined(GGML_XDNA_TASK352_ONE_SHOT)
+    if (name != nullptr && std::strcmp(name, "ggml_backend_xdna_task352_authorize_once") == 0) {
+        return (void *) ggml_backend_xdna_task352_authorize_once;
+    }
+#endif
+#if defined(GGML_XDNA_TASK352_ONE_SHOT)
+    if (name != nullptr && std::strcmp(name, "ggml_backend_xdna_task352_session_counts") == 0) {
+        return (void *) ggml_backend_xdna_task352_session_counts;
     }
 #endif
     if (name != nullptr &&
@@ -6107,7 +4988,26 @@ static void * ggml_backend_xdna_reg_get_proc_address(
         std::strcmp(name, "ggml_backend_xdna_run_q4k_q8k_k2560") == 0) {
         return (void *) ggml_backend_xdna_run_q4k_q8k_k2560;
     }
-
+    if (name != nullptr && std::strcmp(name, "ggml_backend_xdna_configure_submission_limit") == 0) {
+        return (void *) ggml_backend_xdna_configure_submission_limit;
+    }
+    if (name != nullptr && std::strcmp(name, "ggml_backend_xdna_ffn_scheduler_reason") == 0) {
+        return (void *) ggml_backend_xdna_ffn_scheduler_reason;
+    }
+    if (name != nullptr && std::strcmp(name, "ggml_backend_xdna_configure_submission_limit") == 0) {
+        return (void *) ggml_backend_xdna_configure_submission_limit;
+    }
+#if defined(GGML_XDNA_TASK370_PHYSICAL_AUTH)
+    if (name != nullptr && std::strcmp(name, "ggml_backend_xdna_task370_authorize_q6_once") == 0) {
+        return (void *) ggml_backend_xdna_task370_authorize_q6_once;
+    }
+    if (name != nullptr && std::strcmp(name, "ggml_backend_xdna_task370_session_stats") == 0) {
+        return (void *) ggml_backend_xdna_task370_session_stats;
+    }
+#endif
+    if (name != nullptr && std::strcmp(name, "ggml_backend_xdna_scheduler_preflight_state") == 0) {
+        return (void *) ggml_backend_xdna_scheduler_preflight_state;
+    }
     return nullptr;
 }
 
@@ -6116,7 +5016,30 @@ static const struct ggml_backend_reg_i ggml_backend_xdna_reg_i = {
     /* .get_device_count = */ ggml_backend_xdna_reg_get_device_count,
     /* .get_device       = */ ggml_backend_xdna_reg_get_device,
     /* .get_proc_address = */ ggml_backend_xdna_reg_get_proc_address,
+
 };
+#if defined(GGML_XDNA_FFN_HOST_TEST)
+ggml_backend_t ggml_backend_xdna_test_backend_create(
+        ggml_xdna_ffn::runtime * runtime, bool preflight_valid, bool authorized) {
+    if (runtime == nullptr) return nullptr;
+    auto * owner = new ggml_backend_xdna_ffn_test_owner();
+    owner->device_context.active_profile = ggml_backend_xdna_kernel_profile::q4k_q8k_k2560;
+    owner->device_context.active_backend_count = 1;
+    owner->device_context.atomic_ffn_test_preflight_valid = preflight_valid;
+    owner->device_context.atomic_ffn_test_authorized = authorized;
+    owner->device.iface = ggml_backend_xdna_device_i;
+    owner->device.reg = &owner->reg;
+    owner->device.context = &owner->device_context;
+    owner->reg.api_version = GGML_BACKEND_API_VERSION;
+    owner->reg.iface = ggml_backend_xdna_reg_i;
+    owner->reg.context = &owner->device;
+    auto * backend_ctx = new ggml_backend_xdna_backend_context();
+    backend_ctx->device_context = &owner->device_context;
+    backend_ctx->atomic_ffn_test_runtime = runtime;
+    backend_ctx->atomic_ffn_test_owner = owner;
+    return new ggml_backend{ggml_backend_xdna_guid(), ggml_backend_xdna_i, &owner->device, backend_ctx};
+}
+#endif
 
 ggml_backend_reg_t ggml_backend_xdna_reg(void) {
     static ggml_backend_xdna_context context =
@@ -6139,3 +5062,36 @@ ggml_backend_reg_t ggml_backend_xdna_reg(void) {
 }
 
 GGML_BACKEND_DL_IMPL(ggml_backend_xdna_reg)
+
+// Moved here from ggml-xdna-ffn-xrt.cpp: the FFN atomic runtime that shared that file was
+// removed, but the backend context still instantiates ggml_backend_xdna_xrt_session, so its
+// four member definitions have to live somewhere.
+bool ggml_backend_xdna_xrt_session::open_device(std::string * error) {
+    std::lock_guard<std::mutex> lock(mutex);
+    const bool opened = ggml_xdna_ffn::open_device_with_error([&]() {
+        if (!device) { device_open_attempts.fetch_add(1, std::memory_order_relaxed); device = std::make_unique<xrt::device>(0); }
+    }, error);
+    if (!opened && error) {
+        const char * root = std::getenv("XILINX_XRT");
+        *error += " xrt_core_candidate=";
+        *error += ggml_xdna_ffn::xrt_core_candidate_path(root);
+    }
+    if (std::getenv("GGML_XDNA_TASK370_TRACE") != nullptr)
+        std::fprintf(stderr, "TASK370_XRT_OPEN attempts=%u status=%s%s%s\n",
+            device_open_attempts.load(std::memory_order_relaxed), opened ? "PASS" : "FAIL",
+            error != nullptr && !error->empty() ? " error=" : "", error != nullptr ? error->c_str() : "");
+    return opened;
+}
+
+bool ggml_backend_xdna_xrt_session::configure_submission_limit(uint32_t limit) {
+    return ggml_xdna_ffn::configure_submission_budget(submissions, submission_limit, limit);
+}
+
+bool ggml_backend_xdna_xrt_session::claim_submission() {
+    return ggml_xdna_ffn::claim_limited_submission(submissions, submission_limit.load(std::memory_order_acquire));
+}
+
+ggml_backend_xdna_xrt_session::~ggml_backend_xdna_xrt_session() {
+    ffn_output.reset(); ffn_down.reset(); ffn_gateup.reset(); ffn_instruction.reset();
+    ffn_kernel.reset(); ffn_context.reset(); ffn_xclbin.reset(); device.reset();
+}

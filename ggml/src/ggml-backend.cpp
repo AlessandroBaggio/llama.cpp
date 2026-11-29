@@ -866,6 +866,7 @@ struct ggml_backend_sched {
     struct ggml_tensor ** hv_tensor_copies;      // [hash_set.size][n_backends][n_copies]
 
     int * node_backend_ids; // [graph_size]
+    std::vector<std::pair<const ggml_tensor *, int>> last_reserved_assignments;
     int * leaf_backend_ids; // [graph_size]
 
     int * prev_node_backend_ids; // [graph_size]
@@ -2402,6 +2403,13 @@ bool ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph *
     ggml_backend_sched_synchronize(sched);
 
     ggml_backend_sched_split_graph(sched, measure_graph);
+    sched->last_reserved_assignments.clear();
+    sched->last_reserved_assignments.reserve(measure_graph->n_nodes);
+    for (int i = 0; i < measure_graph->n_nodes; ++i) {
+        struct ggml_tensor * node = measure_graph->nodes[i];
+        sched->last_reserved_assignments.emplace_back(node, tensor_backend_id(node));
+    }
+
 
     if (!ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids)) {
         return false;
@@ -2564,6 +2572,17 @@ ggml_backend_t ggml_backend_sched_get_tensor_backend(ggml_backend_sched_t sched,
         return NULL;
     }
     return sched->backends[backend_index];
+}
+
+ggml_backend_t ggml_backend_sched_get_last_reserved_tensor_backend(ggml_backend_sched_t sched, const struct ggml_tensor * node) {
+    GGML_ASSERT(sched);
+    for (const auto & assignment : sched->last_reserved_assignments) {
+        if (assignment.first == node) {
+            const int backend_index = assignment.second;
+            return backend_index >= 0 ? sched->backends[backend_index] : NULL;
+        }
+    }
+    return NULL;
 }
 
 // utils

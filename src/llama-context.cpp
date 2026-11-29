@@ -629,6 +629,66 @@ void llama_context::sched_reserve() {
 
     const uint32_t n_outputs_pp = std::min(n_tokens, cparams.n_outputs_max);
 
+    auto audit_xdna_schedule = [this](const char * phase, uint32_t n_tokens, ggml_cgraph * graph) {
+        if (graph == nullptr) return;
+        const bool emit = std::getenv("GGML_XDNA_SCHEDULER_AUDIT") != nullptr;
+        ggml_backend_t xdna = nullptr;
+        for (ggml_backend_t backend : backend_ptrs) {
+            ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+            ggml_backend_reg_t reg = dev == nullptr ? nullptr : ggml_backend_dev_backend_reg(dev);
+            if (reg != nullptr && std::strcmp(ggml_backend_reg_name(reg), "XDNA") == 0) { xdna = backend; break; }
+        }
+        if (xdna == nullptr) {
+            if (emit) std::fprintf(stderr, "TASK369_SCHEDULER phase=%s XDNA_backend=absent built=0 recognized=0 assigned_xdna=0 assigned_cpu=0\n", phase);
+            return;
+        }
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(xdna));
+        using reason_fn = const char * (*)(ggml_backend_reg_t, const ggml_tensor *);
+        using budget_fn = bool (*)(ggml_backend_reg_t, uint32_t);
+        auto get_reason = reinterpret_cast<reason_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_xdna_ffn_scheduler_reason"));
+        auto set_budget = reinterpret_cast<budget_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_xdna_configure_submission_limit"));
+        auto buft_name = [](const ggml_tensor * t) {
+            return t == nullptr || t->buffer == nullptr ? "none" : ggml_backend_buft_name(ggml_backend_buffer_get_type(t->buffer));
+        };
+        auto tensor_bytes = [](const ggml_tensor * t) { return t == nullptr ? size_t{0} : ggml_nbytes(t); };
+        int built = 0, recognized = 0, assigned_xdna = 0, assigned_cpu = 0, rejected = 0;
+        for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
+            ggml_tensor * node = ggml_graph_node(graph, i);
+            if (node == nullptr || node->op != GGML_OP_CUSTOM || node->src[0] == nullptr ||
+                node->src[0]->type != GGML_TYPE_Q4_K || node->src[0]->ne[0] != 2560 || node->src[0]->ne[1] != 9216) continue;
+            ++built;
+            const bool deps_valid = node->src[1] != nullptr && node->src[2] != nullptr && node->src[3] != nullptr &&
+                node->src[1]->type == GGML_TYPE_Q4_K && node->src[2]->type == GGML_TYPE_Q4_K &&
+                node->src[3]->type == GGML_TYPE_F32 && node->ne[0] == 2560 && node->ne[1] == 1;
+            const bool supported = deps_valid && ggml_backend_supports_op(xdna, node);
+            if (supported) ++recognized;
+            ggml_backend_t assigned = ggml_backend_sched_get_last_reserved_tensor_backend(sched.get(), node);
+            ggml_backend_dev_t assigned_dev = assigned == nullptr ? nullptr : ggml_backend_get_device(assigned);
+            const bool is_xdna = assigned != nullptr && assigned_dev != nullptr && assigned_dev == ggml_backend_get_device(xdna);
+            const bool is_cpu = assigned_dev != nullptr && ggml_backend_dev_type(assigned_dev) == GGML_BACKEND_DEVICE_TYPE_CPU;
+            if (is_xdna) ++assigned_xdna; else if (is_cpu) ++assigned_cpu; else ++rejected;
+            const char * reason = !deps_valid ? "invalid_dependencies_or_shape" :
+                (!supported ? (get_reason != nullptr ? get_reason(reg, node) : "backend_supports_op_false") :
+                 (is_xdna ? "assigned_to_xdna" : "scheduler_selected_other_backend"));
+            if (emit) std::fprintf(stderr,
+                "TASK369_SCHED_NODE phase=%s index=%d name=%s built=1 recognized=%d assigned=%s reason=%s type=%s K=%lld M=%lld rhs=%lld deps_valid=%d buffer_owner=%s gate_buft=%s up_buft=%s down_buft=%s input_buft=%s output_buft=%s bytes_gate=%zu bytes_up=%zu bytes_down=%zu bytes_input=%zu bytes_output=%zu\n",
+                phase, i, ggml_get_name(node), supported ? 1 : 0, assigned != nullptr ? ggml_backend_name(assigned) : "none", reason,
+                ggml_type_name(node->src[0]->type), (long long) node->src[0]->ne[0], (long long) node->src[0]->ne[1],
+                node->src[3] != nullptr ? (long long) node->src[3]->ne[1] : 0, deps_valid ? 1 : 0, assigned != nullptr ? ggml_backend_name(assigned) : "none",
+                buft_name(node->src[0]), buft_name(node->src[1]), buft_name(node->src[2]), buft_name(node->src[3]), buft_name(node),
+                tensor_bytes(node->src[0]), tensor_bytes(node->src[1]), tensor_bytes(node->src[2]), tensor_bytes(node->src[3]), tensor_bytes(node));
+        }
+        if (emit) std::fprintf(stderr,
+            "TASK369_SCHEDULER phase=%s tokens=%u built=%d recognized=%d assigned_xdna=%d assigned_cpu=%d rejected=%d graph_nodes=%d splits=%d scheduler_copies=%d buffer_allocation_bytes=%zu execution=NOT_RUN\n",
+            phase, n_tokens, built, recognized, assigned_xdna, assigned_cpu, rejected, ggml_graph_n_nodes(graph),
+            ggml_backend_sched_get_n_splits(sched.get()), ggml_backend_sched_get_n_copies(sched.get()),
+            ggml_backend_sched_get_buffer_size(sched.get(), xdna));
+        if (std::strcmp(phase, "PROMPT_PROCESSING") == 0 && n_tokens == 1 && assigned_xdna > 0) {
+            const bool budget_ok = set_budget != nullptr && set_budget(reg, static_cast<uint32_t>(assigned_xdna));
+            std::fprintf(stderr, "TASK369_SUBMISSION_BUDGET assigned_nodes=%d limit=%d configured=%d scope=one_graph_attempts_no_refund\n",
+                assigned_xdna, assigned_xdna, budget_ok ? 1 : 0);
+        }
+    };
 
 #if defined(GGML_XDNA_BUILD_DIAGNOSTICS) && GGML_XDNA_BUILD_DIAGNOSTICS
     auto trace_reserve_phase = [&](const char * phase, uint32_t phase_tokens, uint32_t phase_seqs, uint32_t phase_outputs, ggml_cgraph * phase_graph) {
@@ -676,6 +736,7 @@ void llama_context::sched_reserve() {
 
         n_splits_pp = ggml_backend_sched_get_n_splits(sched.get());
         n_nodes_pp  = ggml_graph_n_nodes(gf);
+        audit_xdna_schedule("PROMPT_PROCESSING", n_tokens, gf);
 #if defined(GGML_XDNA_BUILD_DIAGNOSTICS) && GGML_XDNA_BUILD_DIAGNOSTICS
         trace_reserve_phase("PROMPT_PROCESSING", n_tokens, n_seqs, n_outputs_pp, gf);
 #endif
@@ -690,6 +751,7 @@ void llama_context::sched_reserve() {
 
         n_splits_tg = ggml_backend_sched_get_n_splits(sched.get());
         n_nodes_tg  = ggml_graph_n_nodes(gf);
+        audit_xdna_schedule("TG", n_seqs, gf);
 #if defined(GGML_XDNA_BUILD_DIAGNOSTICS) && GGML_XDNA_BUILD_DIAGNOSTICS
         trace_reserve_phase("TG", n_seqs, n_seqs, n_seqs, gf);
 #endif
@@ -705,6 +767,7 @@ void llama_context::sched_reserve() {
         if (!gf) {
             throw std::runtime_error("failed to allocate compute pp buffers");
         }
+        audit_xdna_schedule("PP2", n_tokens, gf);
 #if defined(GGML_XDNA_BUILD_DIAGNOSTICS) && GGML_XDNA_BUILD_DIAGNOSTICS
         trace_reserve_phase("PP2", n_tokens, n_seqs, n_outputs_pp, gf);
 #endif
@@ -2520,6 +2583,7 @@ llm_graph_params llama_context::graph_params(
         /*.n_outputs   =*/ n_outputs,
         /*.cb          =*/ graph_get_cb(),
         /*.res         =*/ res,
+        /*.error       =*/ std::make_shared<llm_graph_error>(),
     };
 }
 
