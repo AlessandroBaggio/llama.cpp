@@ -4667,8 +4667,19 @@ static bool ggml_backend_xdna_device_supports_op(
         // GGML_OP_MUL_MAT and returns GGML_STATUS_FAILED on anything else, so every
         // ADD/RMS_NORM/ROPE it claimed killed the graph with error -1.
         switch (op->op) {
-            case GGML_OP_MUL_MAT:
-                return true;
+            case GGML_OP_MUL_MAT: {
+                // graph_compute_single_node rejects src1->ne[1] != 1 unless the
+                // per-column prefill loop is armed, and that rejection returns
+                // GGML_STATUS_FAILED leaving the output tensor uninitialised --
+                // it does not fall back. Claiming every MUL_MAT here is what made
+                // any -ub > 1 produce garbage instead of an error.
+                const struct ggml_tensor * rhs = op->src[1];
+                if (rhs == nullptr) {
+                    return false;
+                }
+                return rhs->ne[1] == 1 ||
+                       (rhs->ne[1] > 1 && std::getenv("GGML_XDNA_NPU_PREFILL") != nullptr);
+            }
             // No execution, but the loader pre-allocates tensors in this buffer,
             // and ggml_backend_sched_backend_id_from_cur aborts on a pre-allocated
             // tensor whose backend rejects the op. These must stay claimed.
