@@ -2036,6 +2036,27 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
 // graph_compute_async itself is async, so the kernel wait is paid at the NEXT
 // split's boundary and lands here, attributed to the split that pays it.
 static double ggml_xdna_sched_boundary_ms[GGML_SCHED_MAX_BACKENDS] = {};
+static double ggml_xdna_sched_split_ms[GGML_SCHED_MAX_BACKENDS] = {};
+static int    ggml_xdna_sched_split_n [GGML_SCHED_MAX_BACKENDS] = {};
+
+// Per-split wall clock, attributed by backend. The destructor synchronises so
+// asynchronous device work cannot be billed to the following split, which is
+// what made boundary_* read 2.4 ms against a 1480 ms total.
+struct ggml_xdna_split_timer {
+    ggml_backend_t backend;
+    int id;
+    std::chrono::steady_clock::time_point t0;
+    ggml_xdna_split_timer(ggml_backend_t b, int i)
+        : backend(b), id(i), t0(std::chrono::steady_clock::now()) {}
+    ~ggml_xdna_split_timer() {
+        ggml_backend_synchronize(backend);
+        if (id >= 0 && id < GGML_SCHED_MAX_BACKENDS) {
+            ggml_xdna_sched_split_ms[id] += std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t0).count();
+            ggml_xdna_sched_split_n[id] += 1;
+        }
+    }
+};
 #endif
 static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
 #if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
@@ -2075,6 +2096,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
 #endif
 #if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
         const auto t_boundary = std::chrono::steady_clock::now();
+        ggml_xdna_split_timer xdna_split_timer(split_backend, split_backend_id);
 #endif
 
         // ensure the previous split's async work has completed before we start
@@ -2541,6 +2563,13 @@ enum ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sch
                          ggml_xdna_sched_boundary_ms[b]);
             ggml_xdna_sched_boundary_ms[b] = 0.0;
         }
+          for (int b = 0; b < sched->n_backends; ++b) {
+              std::fprintf(stderr, " split_%s_ms=%.1f split_%s_n=%d",
+                           ggml_backend_name(sched->backends[b]), ggml_xdna_sched_split_ms[b],
+                           ggml_backend_name(sched->backends[b]), ggml_xdna_sched_split_n[b]);
+              ggml_xdna_sched_split_ms[b] = 0.0;
+              ggml_xdna_sched_split_n[b] = 0;
+          }
         std::fprintf(stderr, "\n");
         return st;
     }
