@@ -2058,6 +2058,22 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         int split_backend_id = split->backend_id;
         ggml_backend_t split_backend = sched->backends[split_backend_id];
 #if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
+        {
+            static bool split_dumped = false;
+            if (!split_dumped && sched->n_splits > 100) {
+                if (split_id == sched->n_splits - 1) { split_dumped = true; }
+                const int nn = split->graph.n_nodes;
+                const ggml_tensor * fn = nn > 0 ? split->graph.nodes[0] : nullptr;
+                const ggml_tensor * ln = nn > 0 ? split->graph.nodes[nn - 1] : nullptr;
+                std::fprintf(stderr,
+                    "XDNA_SPLIT_DUMP id=%d backend=%s nodes=%d first=%s(%s) last=%s(%s)\n",
+                    split_id, ggml_backend_name(split_backend), nn,
+                    fn ? ggml_op_name(fn->op) : "-", (fn && fn->name) ? fn->name : "-",
+                    ln ? ggml_op_name(ln->op) : "-", (ln && ln->name) ? ln->name : "-");
+            }
+        }
+#endif
+#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
         const auto t_boundary = std::chrono::steady_clock::now();
 #endif
 
