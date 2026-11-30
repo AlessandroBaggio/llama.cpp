@@ -2028,6 +2028,15 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
     return true;
 }
 
+#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
+// Per-backend split boundary cost, indexed by backend id. Accumulated inside
+// ggml_backend_sched_compute_splits and printed by the caller. The boundary is
+// everything from the top of a split iteration to just before its
+// graph_compute_async: the previous backend's synchronize plus the input copies.
+// graph_compute_async itself is async, so the kernel wait is paid at the NEXT
+// split's boundary and lands here, attributed to the split that pays it.
+static double ggml_xdna_sched_boundary_ms[GGML_SCHED_MAX_BACKENDS] = {};
+#endif
 static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
 #if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
     const bool execution_trace = std::getenv("GGML_XDNA_EXECUTION_TRACE") != nullptr;
@@ -2048,6 +2057,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         struct ggml_backend_sched_split * split = &splits[split_id];
         int split_backend_id = split->backend_id;
         ggml_backend_t split_backend = sched->backends[split_backend_id];
+#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
+        const auto t_boundary = std::chrono::steady_clock::now();
+#endif
 
         // ensure the previous split's async work has completed before we start
         // this split, the allocator may have reused buffer regions across splits
@@ -2200,6 +2212,12 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         if (execution_trace) {
             std::fprintf(stderr, "XDNA_EXECUTION_TRACE scheduler split=%d backend=%s nodes=%d inputs=%d\n", split_id, ggml_backend_name(split_backend), split->graph.n_nodes, split->n_inputs);
         }
+#endif
+#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
+        // Everything between the top of this iteration and here: the previous
+        // backend's synchronize plus the input copies. That is the boundary cost.
+        ggml_xdna_sched_boundary_ms[split_backend_id] += std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t_boundary).count();
 #endif
         if (!sched->callback_eval) {
 #if defined(GGML_XDNA_RUNTIME_TRACE)
@@ -2499,8 +2517,15 @@ enum ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sch
         const enum ggml_status st = ggml_backend_sched_compute_splits(sched);
         const double ms = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - t_call).count();
-        std::fprintf(stderr, "XDNA_SCHED_TIMERS compute_splits_ms=%.1f n_splits=%d status=%d\n",
+        std::fprintf(stderr, "XDNA_SCHED_TIMERS compute_splits_ms=%.1f n_splits=%d status=%d",
                      ms, sched->n_splits, static_cast<int>(st));
+        for (int b = 0; b < sched->n_backends; ++b) {
+            std::fprintf(stderr, " boundary_%s=%.1f",
+                         ggml_backend_name(sched->backends[b]),
+                         ggml_xdna_sched_boundary_ms[b]);
+            ggml_xdna_sched_boundary_ms[b] = 0.0;
+        }
+        std::fprintf(stderr, "\n");
         return st;
     }
 #else
