@@ -1551,6 +1551,11 @@ struct ggml_backend_xdna_ffn_test_owner {
 };
 #endif
 
+// Time spent inside the CPU delegate. Refused matmuls run there, inside a
+// split assigned to this backend, so the scheduler bills it to split_XDNA_ms.
+static double g_xdna_cpu_delegate_ms = 0.0;
+static unsigned long long g_xdna_cpu_delegate_calls = 0;
+
 static void ggml_backend_xdna_free(ggml_backend_t backend) {
     auto * ctx =
         static_cast<ggml_backend_xdna_backend_context *>(backend->context);
@@ -1567,6 +1572,8 @@ static void ggml_backend_xdna_free(ggml_backend_t backend) {
             ctx->hot_q4_cache_ms, ctx->hot_q8_quant_ms,
             (unsigned long long) ctx->hot_run_count,
             (unsigned long long) ctx->hot_q4_to_device);
+          std::fprintf(stderr, "XDNA_CPU_DELEGATE ms=%.1f calls=%llu\n",
+              g_xdna_cpu_delegate_ms, g_xdna_cpu_delegate_calls);
     }
 #endif
 
@@ -2222,6 +2229,7 @@ static int ggml_backend_xdna_run_gate_up_pair(
         ggml_backend_xdna_backend_context * ctx, const ggml_tensor * gate, const ggml_tensor * up);
 
 
+
 static enum ggml_status ggml_backend_xdna_graph_compute(
         ggml_backend_t backend,
         struct ggml_cgraph * cgraph) {
@@ -2342,8 +2350,12 @@ static enum ggml_status ggml_backend_xdna_graph_compute(
             one.size = 1;
             one.n_nodes = 1;
             one.nodes = &single_node;   // nodes is a pointer, not an array
+            const auto t_delegate = std::chrono::steady_clock::now();
             const enum ggml_status st = ctx->device_context->cpu_internal->iface.graph_compute(
                 ctx->device_context->cpu_internal.get(), &one);
+            g_xdna_cpu_delegate_ms += std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t_delegate).count();
+            g_xdna_cpu_delegate_calls += 1;
             if (st != GGML_STATUS_SUCCESS) {
                 std::fprintf(stderr, "ggml_xdna: cpu delegate failed on node %d (op=%d)\n",
                              i, static_cast<int>(node->op));
@@ -2421,8 +2433,12 @@ static enum ggml_status ggml_backend_xdna_graph_compute(
             fb.size = 1;
             fb.n_nodes = 1;
             fb.nodes = &fb_node;
-            status = ctx->device_context->cpu_internal->iface.graph_compute(
-                ctx->device_context->cpu_internal.get(), &fb);
+              const auto t_fallback = std::chrono::steady_clock::now();
+              status = ctx->device_context->cpu_internal->iface.graph_compute(
+                  ctx->device_context->cpu_internal.get(), &fb);
+              g_xdna_cpu_delegate_ms += std::chrono::duration<double, std::milli>(
+                  std::chrono::steady_clock::now() - t_fallback).count();
+              g_xdna_cpu_delegate_calls += 1;
             ++xdna_cpu_fallbacks;
             if (status == GGML_STATUS_SUCCESS) {
                 ++compute_nodes;
