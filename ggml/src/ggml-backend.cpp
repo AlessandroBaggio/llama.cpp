@@ -14,6 +14,9 @@
 #include "ggml-impl.h"
 
 #include <assert.h>
+#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
+#include <chrono>
+#endif
 #include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -2486,7 +2489,23 @@ enum ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sch
     }
 #endif
 
+#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
+    // One clock around the whole split loop. graph_compute_async is async, so timing
+    // individual calls measures submission only; the wait is paid on the NEXT split's
+    // synchronize. This tells us whether the split loop covers the unmeasured 80% at
+    // all, before instrumenting one clock per backend inside it.
+    {
+        const auto t_call = std::chrono::steady_clock::now();
+        const enum ggml_status st = ggml_backend_sched_compute_splits(sched);
+        const double ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t_call).count();
+        std::fprintf(stderr, "XDNA_SCHED_TIMERS compute_splits_ms=%.1f n_splits=%d status=%d\n",
+                     ms, sched->n_splits, static_cast<int>(st));
+        return st;
+    }
+#else
     return ggml_backend_sched_compute_splits(sched);
+#endif
 }
 
 void ggml_backend_sched_synchronize(ggml_backend_sched_t sched) {
@@ -2979,3 +2998,4 @@ ggml_backend_buffer_t ggml_backend_cpu_buffer_from_ptr(void * ptr, size_t size) 
     GGML_ASSERT((uintptr_t)ptr % TENSOR_ALIGNMENT == 0 && "buffer pointer must be aligned");
     return ggml_backend_buffer_init(ggml_backend_cpu_buffer_from_ptr_type(), ggml_backend_cpu_buffer_from_ptr_i, ptr, size);
 }
+
