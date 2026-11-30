@@ -17,6 +17,14 @@ static bool ggml_backend_xdna_parse_init_params(
 
     xclbin_path->clear();
 
+    if (params == nullptr) {
+        // llama.cpp opens every device with params=nullptr (llama-context.cpp,
+        // llama-model-loader.cpp), so without this the backend can only ever
+        // register profile=none and refuse every op. The env var lets the
+        // profile be armed from outside the host without patching callers.
+        params = std::getenv("GGML_XDNA_INIT_PARAMS");
+    }
+
     if (params == nullptr || params[0] == '\0') {
         return true;
     }

@@ -4619,15 +4619,22 @@ static bool ggml_backend_xdna_device_supports_op(
                 std::fprintf(stderr, "XDNA_SO_CENSUS %s\n", k1);
             }
         }
-        // Everything is claimed. The loop sends the matmuls our kernel owns to the NPU and every
-        // other node to the CPU delegate, which runs in place on the mapped BO. Claiming only the
-        // matmul would abort in ggml-backend.cpp the moment the buffer is not host-visible.
+        // Only the matmul is claimed. The old code claimed 19 ops because the BO
+        // buffer type is not host-visible, and ggml-backend aborts when a node is
+        // placed on a backend that cannot run it with a non-host buffer. That
+        // premise no longer holds when the weights stay in host CPU buffers
+        // (GGML_CPU_REPACK=OFF gives src_host=1), and claiming the rest is now
+        // actively wrong: ggml_backend_xdna_graph_compute_single_node accepts only
+        // GGML_OP_MUL_MAT and returns GGML_STATUS_FAILED on anything else, so every
+        // ADD/RMS_NORM/ROPE it claimed killed the graph with error -1.
         switch (op->op) {
-            case GGML_OP_MUL_MAT: case GGML_OP_NONE: case GGML_OP_RESHAPE: case GGML_OP_VIEW:
-            case GGML_OP_PERMUTE: case GGML_OP_TRANSPOSE: case GGML_OP_CONT: case GGML_OP_ADD:
-            case GGML_OP_MUL: case GGML_OP_SCALE: case GGML_OP_RMS_NORM: case GGML_OP_ROPE:
-            case GGML_OP_SOFT_MAX: case GGML_OP_GET_ROWS: case GGML_OP_SET_ROWS: case GGML_OP_CPY:
-            case GGML_OP_SQR: case GGML_OP_SQRT: case GGML_OP_DIV:
+            case GGML_OP_MUL_MAT:
+                return true;
+            // No execution, but the loader pre-allocates tensors in this buffer,
+            // and ggml_backend_sched_backend_id_from_cur aborts on a pre-allocated
+            // tensor whose backend rejects the op. These must stay claimed.
+            case GGML_OP_NONE: case GGML_OP_RESHAPE: case GGML_OP_VIEW:
+            case GGML_OP_PERMUTE: case GGML_OP_TRANSPOSE: case GGML_OP_CONT:
                 return true;
             default:
                 break;
