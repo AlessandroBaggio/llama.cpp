@@ -1558,6 +1558,17 @@ static void ggml_backend_xdna_free(ggml_backend_t backend) {
     auto * test_owner = ctx == nullptr ? nullptr :
         static_cast<ggml_backend_xdna_ffn_test_owner *>(ctx->atomic_ffn_test_owner);
 #endif
+#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
+    if (ctx != nullptr) {
+        std::fprintf(stderr,
+            "XDNA_HOT_PERF q4_sync_ms=%.1f q8_sync_ms=%.1f submit_wait_ms=%.1f "
+            "q4_cache_ms=%.1f q8_quant_ms=%.1f runs=%llu q4_to_device=%llu\n",
+            ctx->hot_q4_sync_ms, ctx->hot_q8_sync_ms, ctx->hot_submit_wait_ms,
+            ctx->hot_q4_cache_ms, ctx->hot_q8_quant_ms,
+            (unsigned long long) ctx->hot_run_count,
+            (unsigned long long) ctx->hot_q4_to_device);
+    }
+#endif
 
 
     std::unique_lock<std::mutex> device_state_lock;
@@ -2898,27 +2909,47 @@ static bool ggml_backend_xdna_run_batched_shape(
                 state.kernel.get(), "NONE", "backend-owned BO set mapped and instruction BO synced");
         }
         else if (state.instruction_count != instruction_count || std::memcmp(state.buf_instr, state.instructions.data(), instruction_count * sizeof(uint32_t)) != 0) return false;
+#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
+        const auto hot_cache_t0 = std::chrono::steady_clock::now();
+#endif
         if (!ggml_backend_xdna_q4_cache_apply(ctx, ggml_backend_xdna_q4_shape_from_rows(state.rows), q4_rows, state.rows, state.buf_q4)) {
             return false;
         }
+#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
+        ctx->hot_q4_cache_ms += std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - hot_cache_t0).count();
+#endif
         {
-            GGML_XDNA_DIAG_ONLY(const auto t0 = std::chrono::steady_clock::now();)
             std::vector<block_q8_K> q8(block_count); std::memset(q8.data(), 0, q8_row_bytes);
+#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
+            const auto hot_q8_t0 = std::chrono::steady_clock::now();
+#endif
             quantize_row_q8_K_ref(activations, q8.data(), 2560); std::memcpy(state.buf_q8, q8.data(), q8_row_bytes);
-            GGML_XDNA_DIAG_ONLY(const auto t1 = std::chrono::steady_clock::now();)
-            GGML_XDNA_DIAG_ONLY(ctx->timers.q8_quant_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();)
+#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
+            ctx->hot_q8_quant_ms += std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - hot_q8_t0).count();
+#endif
         }
         {
-            GGML_XDNA_DIAG_ONLY(const auto t0 = std::chrono::steady_clock::now();)
-            ggml_backend_xdna_sync_host_written_bo(*state.bo_q4, "K=2560 batched q4 transport (HOST_ONLY)"); GGML_XDNA_DIAG_ONLY(++ctx->q4_to_device;)
-            GGML_XDNA_DIAG_ONLY(const auto t1 = std::chrono::steady_clock::now();)
-            GGML_XDNA_DIAG_ONLY(ctx->timers.q4_sync_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();)
+#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
+            const auto hot_t0 = std::chrono::steady_clock::now();
+#endif
+            ggml_backend_xdna_sync_host_written_bo(*state.bo_q4, "K=2560 batched q4 transport (HOST_ONLY)");
+#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
+            ctx->hot_q4_sync_ms += std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - hot_t0).count();
+            ++ctx->hot_q4_to_device;
+#endif
         }
         {
-            GGML_XDNA_DIAG_ONLY(const auto t0 = std::chrono::steady_clock::now();)
-            ggml_backend_xdna_sync_host_written_bo(*state.bo_q8, "K=2560 batched q8 activation (HOST_ONLY)"); GGML_XDNA_DIAG_ONLY(++ctx->q8_to_device;)
-            GGML_XDNA_DIAG_ONLY(const auto t1 = std::chrono::steady_clock::now();)
-            GGML_XDNA_DIAG_ONLY(ctx->timers.q8_sync_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();)
+#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
+            const auto hot_t1 = std::chrono::steady_clock::now();
+#endif
+            ggml_backend_xdna_sync_host_written_bo(*state.bo_q8, "K=2560 batched q8 activation (HOST_ONLY)");
+#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
+            ctx->hot_q8_sync_ms += std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - hot_t1).count();
+#endif
         }
         {
             const size_t shape_index = static_cast<size_t>(ggml_backend_xdna_q4_shape_from_rows(state.rows));
@@ -2927,6 +2958,9 @@ static bool ggml_backend_xdna_run_batched_shape(
 #if defined(GGML_XDNA_RUNTIME_TRACE)
             trace_submission_id = trace_node == nullptr
                 ? 0 : ggml_backend_xdna_runtime_trace_next_submission_id();
+#endif
+#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
+            const auto hot_submit_t0 = std::chrono::steady_clock::now();
 #endif
 #if defined(GGML_XDNA_RUNTIME_TRACE)
             auto run = [&]() {
@@ -2965,6 +2999,11 @@ static bool ggml_backend_xdna_run_batched_shape(
                 return false;
             }
             GGML_XDNA_DIAG_ONLY(const auto wait_end = std::chrono::steady_clock::now();)
+#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
+            ctx->hot_submit_wait_ms += std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - hot_submit_t0).count();
+            ++ctx->hot_run_count;
+#endif
             GGML_XDNA_DIAG_ONLY(timing.wait_ms += std::chrono::duration<double, std::milli>(wait_end - wait_begin).count();)
             GGML_XDNA_DIAG_ONLY(++timing.ops;)
             GGML_XDNA_DIAG_ONLY(ctx->timers.xrt_submit_wait_ms += std::chrono::duration<double, std::milli>(wait_end - submit_begin).count();)

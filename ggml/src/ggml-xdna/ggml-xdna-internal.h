@@ -179,6 +179,21 @@ struct ggml_backend_xdna_backend_context {
     std::set<int64_t> spotchecked_m;
     uint64_t backend_instance_id = 0;
 
+#if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
+    // Perf counters that are actually compiled. The 88 GGML_XDNA_DIAG_ONLY sites in
+    // ggml-xdna.cpp reference ctx->timers and 24 other fields that have never been
+    // declared: the macro is #define'd to ((void)0), so none of that code has ever
+    // been compiled. These three are real on purpose -- they answer whether the
+    // 24x slowdown lives in the weight sync or in the kernel wait.
+    double hot_q4_sync_ms = 0.0;
+    double hot_q8_sync_ms = 0.0;
+    unsigned long long hot_q4_to_device = 0;
+    double hot_submit_wait_ms = 0.0;
+    unsigned long long hot_run_count = 0;
+    double hot_q4_cache_ms = 0.0;
+    double hot_q8_quant_ms = 0.0;
+#endif
+
     ggml_backend_xdna_kernel_profile kernel_profile =
         ggml_backend_xdna_kernel_profile::none;
     ggml_xdna::q4_artifact_profile q4_artifact_profile =
