@@ -93,25 +93,17 @@ bool capture_identity(const graph_match & graph, int64_t * layer_index) {
 
     const char * name = ggml_get_name(graph.output);
     if (name == nullptr) return false;
-    int64_t named_layer = -1;
-    bool has_named_layer = false;
-    const bool original_name = std::strncmp(name, "ffn_out-", 8) == 0 || std::strncmp(name, "ffn_atomic-", 11) == 0;
-    if (original_name) {
-        const char * digits = std::strchr(name, '-') + 1;
-        if (*digits == '\0') return false;
-        for (const char * p = digits; *p; ++p) if (*p < '0' || *p > '9') return false;
-        char * end = nullptr;
-        const long parsed = std::strtol(digits, &end, 10);
-        if (end == digits || *end != '\0' || parsed < 0 || parsed > 32 || std::to_string(parsed) != digits) return false;
-        named_layer = parsed; has_named_layer = true;
-    }
+    // Il nome del nodo d'uscita non e' affidabile: il builder lo chiama
+    // "ffn_down", e la vecchia convenzione "ffn_out-<N>" non esiste fuori dal
+    // selftest. L'indice di layer lo ricava layer_of() dai tre tensori di peso,
+    // che e' piu' forte perche' confronta gate, up e down fra loro.
 
-    const bool original_graph = graph.output->op == GGML_OP_MUL_MAT && graph.output->src[0] == graph.down && original_name;
+    const bool original_graph = graph.output->op == GGML_OP_MUL_MAT && graph.output->src[0] == graph.down;
     const bool atomic_graph = graph.output->op == GGML_OP_CUSTOM &&
         graph.output->src[0] == graph.gate && graph.output->src[1] == graph.up &&
         graph.output->src[2] == graph.down && graph.output->src[3] == graph.input &&
         graph.output->src[4] == nullptr &&
-        (original_name || std::strcmp(name, atomic_node_name(graph.selected)) == 0);
+        std::strcmp(name, atomic_node_name(graph.selected)) == 0;
     if (!original_graph && !atomic_graph) return false;
 
     const char * gate_name = ggml_get_name(graph.gate);
@@ -132,8 +124,7 @@ bool capture_identity(const graph_match & graph, int64_t * layer_index) {
     if (!layer_of(gate_name, "ffn_gate.weight", &gate_layer) ||
         !layer_of(up_name, "ffn_up.weight", &up_layer) ||
         !layer_of(down_name, "ffn_down.weight", &down_layer) ||
-        gate_layer != up_layer || gate_layer != down_layer ||
-        (has_named_layer && named_layer != gate_layer)) return false;
+        gate_layer != up_layer || gate_layer != down_layer) return false;
 
     *layer_index = gate_layer;
     return true;
