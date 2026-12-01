@@ -128,6 +128,7 @@ struct ggml_backend_xdna_context {
     bool atomic_ffn_test_authorized = false;
 #endif
     bool q4_m1024_available = false;
+    bool q4_m2560_available = false;
     bool q4_m4096_available = false;
     bool q4_m8192_available = false;
 };
@@ -337,6 +338,7 @@ struct ggml_backend_xdna_backend_context {
     size_t q4_weight_bo_bytes = 0;
 
     ggml_backend_xdna_batched_state q4_m1024;
+    ggml_backend_xdna_batched_state q4_m2560;
     ggml_backend_xdna_batched_state q4_m4096;
     ggml_backend_xdna_batched_state q4_m8192;
 

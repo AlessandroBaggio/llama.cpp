@@ -2094,8 +2094,12 @@ static enum ggml_status ggml_backend_xdna_graph_compute_single_node(
             GGML_XDNA_DIAG_ONLY(++ctx->batched_m9216;)
             return GGML_STATUS_SUCCESS;
         }
-        if ((m == 1024 && ctx->q4_m1024.available) || (m == 4096 && ctx->q4_m4096.available) || (m == 8192 && ctx->q4_m8192.available)) {
-            auto & state = m == 1024 ? ctx->q4_m1024 : (m == 4096 ? ctx->q4_m4096 : ctx->q4_m8192);
+        if ((m == 1024 && ctx->q4_m1024.available) || (m == 2560 && ctx->q4_m2560.available) ||
+            (m == 4096 && ctx->q4_m4096.available) || (m == 8192 && ctx->q4_m8192.available)) {
+            auto & state = m == 1024 ? ctx->q4_m1024
+                         : m == 2560 ? ctx->q4_m2560
+                         : m == 4096 ? ctx->q4_m4096
+                         : ctx->q4_m8192;
             if (!ggml_backend_xdna_run_batched_shape(ctx, state, q4_rows, expected_q4_bytes, activations, static_cast<size_t>(k), result, expected_dst_bytes, ggml_get_name(node), k, src1->ne[1]
 #if defined(GGML_XDNA_RUNTIME_TRACE)
                     , runtime_trace_node
@@ -4452,8 +4456,9 @@ static ggml_backend_t ggml_backend_xdna_device_init(
         };
         const shape_spec shapes[] = {
             {1024, 0, "GGML_XDNA_Q4K_M1024_INSTS", &ggml_backend_xdna_backend_context::q4_m1024},
-            {4096, 1, "GGML_XDNA_Q4K_M4096_INSTS", &ggml_backend_xdna_backend_context::q4_m4096},
-            {8192, 2, "GGML_XDNA_Q4K_M8192_INSTS", &ggml_backend_xdna_backend_context::q4_m8192},
+            {2560, 1, "GGML_XDNA_Q4K_M2560_INSTS", &ggml_backend_xdna_backend_context::q4_m2560},
+            {4096, 2, "GGML_XDNA_Q4K_M4096_INSTS", &ggml_backend_xdna_backend_context::q4_m4096},
+            {8192, 3, "GGML_XDNA_Q4K_M8192_INSTS", &ggml_backend_xdna_backend_context::q4_m8192},
         };
         for (const auto & shape : shapes) {
             const char * insts = std::getenv(shape.inst_env);
@@ -4470,7 +4475,7 @@ static ggml_backend_t ggml_backend_xdna_device_init(
         if (insts9216 == nullptr || insts9216[0] == '\0' ||
             !ggml_backend_xdna_init_q4k_q8k_k2560_m9216(
                 backend_ctx, runtime_xclbin, insts9216,
-                selected_artifacts->instruction_sha256[3])) {
+                selected_artifacts->instruction_sha256[4])) {   // A8-16 has no single M=9216
             std::fprintf(stderr, "ggml_xdna: missing or invalid canonical instructions for M=9216\n");
             delete backend_ctx;
             return nullptr;

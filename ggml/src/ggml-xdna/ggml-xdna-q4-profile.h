@@ -35,10 +35,10 @@ inline const q4_profile_artifacts * q4_artifacts(q4_artifact_profile /*profile*/
         "7ca7cb212203e6e5d5772d032a983dd6a2ac06dbfd734ef081a59f523d2f4d50",
         115294,
         {"05b263fc798f14fb83affa31a7bebc573f078ca17ed2873399486a25394531a2",   // M=1024
+         "7a950a491b255bd61f45718e2f71175a3f8cc6d168e30f80782f9195fa504276",   // M=2560
          "83c726b3415816bdaac3ebad3bd6c78b0d32783ee8ec607a279a5c6562b960de",   // M=4096
          "5b9b76534a9701328b75d48a6c1f4e310ed6fe340fe73f7e7be70ec9524e2963",   // M=8192
-         "69b5dcaddc3f244fd5c5eb0e5b87c46dd9d4682718e41587f2b72eca3d770356",   // M=9216: kernel provider
-         "69b5dcaddc3f244fd5c5eb0e5b87c46dd9d4682718e41587f2b72eca3d770356"}   // Gate/Up: the pair
+         "69b5dcaddc3f244fd5c5eb0e5b87c46dd9d4682718e41587f2b72eca3d770356"}   // Gate/Up M=9216
     };
     return &a8_16;
 }
