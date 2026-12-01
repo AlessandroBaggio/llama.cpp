@@ -1609,12 +1609,12 @@ static void ggml_backend_xdna_free(ggml_backend_t backend) {
         std::fprintf(stderr,
             "XDNA_HOT_PERF q4_sync_ms=%.1f q8_sync_ms=%.1f submit_wait_ms=%.1f "
             "q4_cache_ms=%.1f q8_quant_ms=%.1f runs=%llu q4_to_device=%llu "
-            "submit_construct_ms=%.1f\n",
+            "submit_construct_ms=%.1f out_sync_ms=%.1f\n",
             ctx->hot_q4_sync_ms, ctx->hot_q8_sync_ms, ctx->hot_submit_wait_ms,
             ctx->hot_q4_cache_ms, ctx->hot_q8_quant_ms,
             (unsigned long long) ctx->hot_run_count,
             (unsigned long long) ctx->hot_q4_to_device,
-              ctx->hot_submit_construct_ms);
+              ctx->hot_submit_construct_ms, ctx->hot_out_sync_ms);
           std::fprintf(stderr, "XDNA_FN_TOTAL m9216_ms=%.1f batched_ms=%.1f\n",
               g_xdna_m9216_total_ms, g_xdna_batched_total_ms);
           std::fprintf(stderr, "XDNA_CPU_DELEGATE ms=%.1f calls=%llu\n",
@@ -3094,7 +3094,9 @@ static bool ggml_backend_xdna_run_batched_shape(
 #if defined(GGML_XDNA_RUNTIME_TRACE)
             if (trace_node != nullptr) {
                 try {
+        const auto t_out_sync = std::chrono::steady_clock::now();
                     state.bo_out->sync(XCL_BO_SYNC_BO_FROM_DEVICE);
+        ctx->hot_out_sync_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_out_sync).count();
                 } catch (const std::exception & e) {
                     ggml_backend_xdna_runtime_trace_event(*trace_node, trace_submission_id, trace_kernel_name, "batched", -1, "OUTPUT_SYNC_EXCEPTION", "ERT_CMD_STATE_COMPLETED", e.what());
                     throw;
@@ -3105,7 +3107,9 @@ static bool ggml_backend_xdna_run_batched_shape(
                 ggml_backend_xdna_runtime_trace_event(*trace_node, trace_submission_id, trace_kernel_name, "batched", -1, "OUTPUT_SYNC_RETURNED", "ERT_CMD_STATE_COMPLETED");
             } else
 #endif
+        const auto t_out_sync = std::chrono::steady_clock::now();
             state.bo_out->sync(XCL_BO_SYNC_BO_FROM_DEVICE);
+        ctx->hot_out_sync_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_out_sync).count();
             GGML_XDNA_DIAG_ONLY(++ctx->output_from_device;)
             std::memcpy(result, state.buf_out, result_bytes);
 #if defined(GGML_XDNA_RUNTIME_TRACE)
@@ -3516,7 +3520,9 @@ static bool ggml_backend_xdna_run_q4k_q8k_k2560_m9216(
 #if defined(GGML_XDNA_RUNTIME_TRACE)
                 if (trace_node != nullptr) {
                     try {
+        const auto t_out_sync = std::chrono::steady_clock::now();
                         bo_out.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
+        ctx->hot_out_sync_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_out_sync).count();
                     } catch (const std::exception & e) {
                         ggml_backend_xdna_runtime_trace_event(*trace_node, trace_submission_id, trace_kernel_name, "m9216", -1, "OUTPUT_SYNC_EXCEPTION", "ERT_CMD_STATE_COMPLETED", e.what());
                         throw;
@@ -3527,7 +3533,9 @@ static bool ggml_backend_xdna_run_q4k_q8k_k2560_m9216(
                     ggml_backend_xdna_runtime_trace_event(*trace_node, trace_submission_id, trace_kernel_name, "m9216", -1, "OUTPUT_SYNC_RETURNED", "ERT_CMD_STATE_COMPLETED");
                 } else
 #endif
+        const auto t_out_sync = std::chrono::steady_clock::now();
                 bo_out.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
+        ctx->hot_out_sync_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_out_sync).count();
             }
             GGML_XDNA_DIAG_ONLY(++ctx->output_from_device;)
             std::memcpy(result, ctx->q4_m9216_buf_out, output_bytes);

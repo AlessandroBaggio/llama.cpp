@@ -189,6 +189,7 @@ struct ggml_backend_xdna_backend_context {
     // Time to construct and enqueue the xrt::run object itself, outside the wait.
     double hot_submit_construct_ms = 0.0;
     double hot_q8_sync_ms = 0.0;
+    double hot_out_sync_ms = 0.0;
     unsigned long long hot_q4_to_device = 0;
     double hot_submit_wait_ms = 0.0;
     unsigned long long hot_run_count = 0;
