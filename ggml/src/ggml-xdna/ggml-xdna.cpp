@@ -1555,6 +1555,12 @@ struct ggml_backend_xdna_ffn_test_owner {
 // split assigned to this backend, so the scheduler bills it to split_XDNA_ms.
 static double g_xdna_cpu_delegate_ms = 0.0;
 static unsigned long long g_xdna_cpu_delegate_calls = 0;
+// Time inside graph_compute_single_node, i.e. everything the NPU path does for
+// one node: kernel lookup, buffer sync, run.wait, output copy. Its sibling is
+// g_xdna_cpu_delegate_ms; together with the loop's own time they must add up to
+// the time the scheduler bills to this split.
+static double g_xdna_single_node_ms = 0.0;
+static unsigned long long g_xdna_single_node_calls = 0;
 
 static void ggml_backend_xdna_free(ggml_backend_t backend) {
     auto * ctx =
@@ -1574,6 +1580,8 @@ static void ggml_backend_xdna_free(ggml_backend_t backend) {
             (unsigned long long) ctx->hot_q4_to_device);
           std::fprintf(stderr, "XDNA_CPU_DELEGATE ms=%.1f calls=%llu\n",
               g_xdna_cpu_delegate_ms, g_xdna_cpu_delegate_calls);
+          std::fprintf(stderr, "XDNA_SINGLE_NODE ms=%.1f calls=%llu\n",
+              g_xdna_single_node_ms, g_xdna_single_node_calls);
     }
 #endif
 
@@ -2365,6 +2373,7 @@ static enum ggml_status ggml_backend_xdna_graph_compute(
             continue;
         }
 
+        const auto t_single_node = std::chrono::steady_clock::now();
         enum ggml_status status =
             ggml_backend_xdna_graph_compute_single_node(
                 backend,
@@ -2373,6 +2382,9 @@ static enum ggml_status ggml_backend_xdna_graph_compute(
 , trace_node_ptr
 #endif
                 );
+        g_xdna_single_node_ms += std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t_single_node).count();
+        g_xdna_single_node_calls += 1;
 
         // The kernel refused this node (a shape or a type it has no kernel for). Recover on the
         // CPU delegate, in place on the same mapped BO, instead of failing the whole ubatch.
