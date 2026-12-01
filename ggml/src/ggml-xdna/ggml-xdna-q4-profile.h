@@ -20,24 +20,23 @@ struct q4_profile_artifacts {
     const char * name;
     const char * xclbin_sha256;
     size_t       xclbin_bytes;
-    const char * instruction_sha256[5]; // M=1024, M=4096, M=8192, M=9216, Gate/Up M=9216
+    const char * instruction_sha256[6]; // M=1024, M=2560, M=4096, M=8192, M=9216, Gate/Up M=9216
 };
 
 inline const q4_profile_artifacts * q4_artifacts(q4_artifact_profile /*profile*/) {
-    // a8_16_g64.xclbin, 115294 B.
-    //   [0] M=1024   [1] M=4096   [2] M=8192
-    //   [3] M=9216: there is no single M=9216 sequence in this xclbin. The slot
-    //       carries the fused gate/up program because that is what the
-    //       kernel/hw_context provider loads; only a paired node is correct.
-    //   [4] Gate/Up M=9216, the pair itself. Same file, verified again here.
+    // a8_16_g64_m9216.xclbin, 115294 B, built with six sequences.
+    // The core ELFs are unchanged from the five-sequence build -- all five of its
+    // instruction files come out byte-identical -- so the only new artifact is
+    // [4]. The xclbin sha differs because aie.xclbin embeds per-build metadata.
     static constexpr q4_profile_artifacts a8_16 = {
         "a8_16",
-        "7ca7cb212203e6e5d5772d032a983dd6a2ac06dbfd734ef081a59f523d2f4d50",
+        "a4a0bdac974af5704757832330e5c0ae2798b6e2ac0a7616163aad79f4118fc3",
         115294,
         {"05b263fc798f14fb83affa31a7bebc573f078ca17ed2873399486a25394531a2",   // M=1024
          "7a950a491b255bd61f45718e2f71175a3f8cc6d168e30f80782f9195fa504276",   // M=2560
          "83c726b3415816bdaac3ebad3bd6c78b0d32783ee8ec607a279a5c6562b960de",   // M=4096
          "5b9b76534a9701328b75d48a6c1f4e310ed6fe340fe73f7e7be70ec9524e2963",   // M=8192
+         "beee62a01032b96145b7c1629cb69984a22744872935eb8ca2eb46303b0e1bbb",   // M=9216, 189876 B
          "69b5dcaddc3f244fd5c5eb0e5b87c46dd9d4682718e41587f2b72eca3d770356"}   // Gate/Up M=9216
     };
     return &a8_16;

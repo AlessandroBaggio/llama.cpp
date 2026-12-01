@@ -4070,7 +4070,8 @@ static bool ggml_backend_xdna_init_bf16_gate_up_kernel(
             "gate_up_shape=M9216,K2560,rhs=1 abi_memory_groups=PASS\n",
             ctx->gate_up_bf16_xclbin_path.c_str(), ctx->gate_up_bf16_xclbin_sha256.c_str(), loaded_bytes.size(), resolved_name.c_str(),
             artifacts->instruction_sha256[0], artifacts->instruction_sha256[1], artifacts->instruction_sha256[2],
-            artifacts->instruction_sha256[3], artifacts->instruction_sha256[4]);
+            artifacts->instruction_sha256[3], artifacts->instruction_sha256[4],
+            artifacts->instruction_sha256[5]);
         return true;
     } catch (const std::exception & e) {
         return fail(e.what());
@@ -4475,12 +4476,12 @@ static ggml_backend_t ggml_backend_xdna_device_init(
         if (insts9216 == nullptr || insts9216[0] == '\0' ||
             !ggml_backend_xdna_init_q4k_q8k_k2560_m9216(
                 backend_ctx, runtime_xclbin, insts9216,
-                selected_artifacts->instruction_sha256[4])) {   // A8-16 has no single M=9216
+                selected_artifacts->instruction_sha256[4])) {
             std::fprintf(stderr, "ggml_xdna: missing or invalid canonical instructions for M=9216\n");
             delete backend_ctx;
             return nullptr;
         }
-        if (selected_artifacts->instruction_sha256[4] != nullptr) {
+        if (selected_artifacts->instruction_sha256[5] != nullptr) {
             const char * gate_up_insts = std::getenv("GGML_XDNA_GATE_UP_INSTS");
             unsigned char digest[GGML_XDNA_SHA256_DIGEST_SIZE];
             char actual[GGML_XDNA_SHA256_DIGEST_SIZE * 2 + 1];
@@ -4491,7 +4492,7 @@ static ggml_backend_t ggml_backend_xdna_device_init(
                 return nullptr;
             }
             ggml_backend_xdna_format_sha256(digest, actual);
-            if (std::strcmp(actual, selected_artifacts->instruction_sha256[4]) != 0) {
+            if (std::strcmp(actual, selected_artifacts->instruction_sha256[5]) != 0) {
                 std::fprintf(stderr, "ggml_xdna: Gate/Up instruction fingerprint mismatch\n");
                 delete backend_ctx;
                 return nullptr;
@@ -4518,7 +4519,8 @@ static ggml_backend_t ggml_backend_xdna_device_init(
         std::fprintf(stderr,
             "XDNA_Q4_STREAMS_VALIDATED profile=%s m1024_sha256=%s m4096_sha256=%s m8192_sha256=%s m9216_sha256=%s gate_up_m9216_sha256=%s\n",
             selected_artifacts->name, selected_artifacts->instruction_sha256[0], selected_artifacts->instruction_sha256[1],
-            selected_artifacts->instruction_sha256[2], selected_artifacts->instruction_sha256[3], selected_artifacts->instruction_sha256[4]);
+            selected_artifacts->instruction_sha256[2], selected_artifacts->instruction_sha256[3],
+            selected_artifacts->instruction_sha256[4], selected_artifacts->instruction_sha256[5]);
     }
     if (requested_profile ==
             ggml_backend_xdna_kernel_profile::q4k_q8k_k2560) {
