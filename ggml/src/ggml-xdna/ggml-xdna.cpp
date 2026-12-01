@@ -1594,11 +1594,13 @@ static void ggml_backend_xdna_free(ggml_backend_t backend) {
     if (ctx != nullptr) {
         std::fprintf(stderr,
             "XDNA_HOT_PERF q4_sync_ms=%.1f q8_sync_ms=%.1f submit_wait_ms=%.1f "
-            "q4_cache_ms=%.1f q8_quant_ms=%.1f runs=%llu q4_to_device=%llu\n",
+            "q4_cache_ms=%.1f q8_quant_ms=%.1f runs=%llu q4_to_device=%llu "
+            "submit_construct_ms=%.1f\n",
             ctx->hot_q4_sync_ms, ctx->hot_q8_sync_ms, ctx->hot_submit_wait_ms,
             ctx->hot_q4_cache_ms, ctx->hot_q8_quant_ms,
             (unsigned long long) ctx->hot_run_count,
-            (unsigned long long) ctx->hot_q4_to_device);
+            (unsigned long long) ctx->hot_q4_to_device,
+              ctx->hot_submit_construct_ms);
           std::fprintf(stderr, "XDNA_CPU_DELEGATE ms=%.1f calls=%llu\n",
               g_xdna_cpu_delegate_ms, g_xdna_cpu_delegate_calls);
           std::fprintf(stderr, "XDNA_SINGLE_NODE ms=%.1f calls=%llu\n",
@@ -3015,7 +3017,7 @@ static bool ggml_backend_xdna_run_batched_shape(
         {
             const size_t shape_index = static_cast<size_t>(ggml_backend_xdna_q4_shape_from_rows(state.rows));
             GGML_XDNA_DIAG_ONLY(auto & timing = ctx->shape_timing[shape_index];)
-            GGML_XDNA_DIAG_ONLY(const auto submit_begin = std::chrono::steady_clock::now();)
+            const auto submit_begin = std::chrono::steady_clock::now();
 #if defined(GGML_XDNA_RUNTIME_TRACE)
             trace_submission_id = trace_node == nullptr
                 ? 0 : ggml_backend_xdna_runtime_trace_next_submission_id();
@@ -3043,8 +3045,9 @@ static bool ggml_backend_xdna_run_batched_shape(
 #else
             auto run = (*state.kernel)(3u, *state.bo_instr, instruction_count, *state.bo_q4, *state.bo_q8, *state.bo_out);
 #endif
-            GGML_XDNA_DIAG_ONLY(const auto submit_end = std::chrono::steady_clock::now();)
-            GGML_XDNA_DIAG_ONLY(timing.submit_ms += std::chrono::duration<double, std::milli>(submit_end - submit_begin).count();)
+            const auto submit_end = std::chrono::steady_clock::now();
+            GGML_XDNA_DIAG_ONLY((void) 0;)
+            ctx->hot_submit_construct_ms += std::chrono::duration<double, std::milli>(submit_end - submit_begin).count();
             GGML_XDNA_DIAG_ONLY(const auto wait_begin = std::chrono::steady_clock::now();)
             GGML_XDNA_DIAG_ONLY(++ctx->xrt_runs; ++ctx->run_waits;)
 #if defined(GGML_XDNA_RUNTIME_TRACE)
@@ -3427,7 +3430,7 @@ static bool ggml_backend_xdna_run_q4k_q8k_k2560_m9216(
         constexpr unsigned int opcode = 3;
         {
             GGML_XDNA_DIAG_ONLY(auto & timing = ctx->shape_timing[static_cast<size_t>(ggml_backend_xdna_q4_shape::m9216)];)
-            GGML_XDNA_DIAG_ONLY(const auto submit_begin = std::chrono::steady_clock::now();)
+            const auto submit_begin = std::chrono::steady_clock::now();
 #if defined(GGML_XDNA_RUNTIME_TRACE)
             trace_submission_id = trace_node == nullptr
                 ? 0 : ggml_backend_xdna_runtime_trace_next_submission_id();
@@ -3460,10 +3463,11 @@ static bool ggml_backend_xdna_run_q4k_q8k_k2560_m9216(
 #if defined(GGML_XDNA_RUNTIME_TRACE)
             if (trace_node != nullptr) ggml_backend_xdna_runtime_trace_event(*trace_node, trace_submission_id, trace_kernel_name, "m9216", -1, "KERNEL_CALL_RETURNED");
 #endif
-            GGML_XDNA_DIAG_ONLY(const auto submit_end = std::chrono::steady_clock::now();)
+            const auto submit_end = std::chrono::steady_clock::now();
             GGML_XDNA_DIAG_ONLY(++ctx->run_constructed;)
             GGML_XDNA_DIAG_ONLY(++ctx->run_live;)
-            GGML_XDNA_DIAG_ONLY(timing.submit_ms += std::chrono::duration<double, std::milli>(submit_end - submit_begin).count();)
+            GGML_XDNA_DIAG_ONLY((void) 0;)
+            ctx->hot_submit_construct_ms += std::chrono::duration<double, std::milli>(submit_end - submit_begin).count();
             GGML_XDNA_DIAG_ONLY(const auto wait_begin = std::chrono::steady_clock::now();)
 #if defined(GGML_XDNA_RUNTIME_TRACE)
             const ert_cmd_state completion_state = ggml_backend_xdna_runtime_trace_wait(

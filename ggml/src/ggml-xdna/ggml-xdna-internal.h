@@ -186,6 +186,8 @@ struct ggml_backend_xdna_backend_context {
     // been compiled. These three are real on purpose -- they answer whether the
     // 24x slowdown lives in the weight sync or in the kernel wait.
     double hot_q4_sync_ms = 0.0;
+    // Time to construct and enqueue the xrt::run object itself, outside the wait.
+    double hot_submit_construct_ms = 0.0;
     double hot_q8_sync_ms = 0.0;
     unsigned long long hot_q4_to_device = 0;
     double hot_submit_wait_ms = 0.0;
