@@ -1563,9 +1563,6 @@ static double g_xdna_single_node_ms = 0.0;
 static unsigned long long g_xdna_single_node_calls = 0;
 static double g_xdna_q8_branch_ms = 0.0;
 static unsigned long long g_xdna_q8_branch_n = 0;
-static unsigned long long g_m9216_calls = 0;
-static unsigned long long g_m9216_ran = 0;
-static unsigned long long g_m9216_exit[8] = {};
 static double g_xdna_kernel_region_ms = 0.0;
 static unsigned long long g_xdna_kernel_region_n = 0;
 
@@ -1608,9 +1605,6 @@ static void ggml_backend_xdna_free(ggml_backend_t backend) {
               g_xdna_q8_branch_ms, g_xdna_q8_branch_n);
           std::fprintf(stderr, "XDNA_KERNEL_REGION ms=%.1f calls=%llu\n",
               g_xdna_kernel_region_ms, g_xdna_kernel_region_n);
-          std::fprintf(stderr, "XDNA_M9216 calls=%llu ran=%llu exits=%llu/%llu/%llu/%llu/%llu/%llu/%llu\n",
-              g_m9216_calls, g_m9216_ran, g_m9216_exit[0], g_m9216_exit[1], g_m9216_exit[2],
-              g_m9216_exit[3], g_m9216_exit[4], g_m9216_exit[5], g_m9216_exit[6]);
     }
 #endif
 
@@ -1718,7 +1712,6 @@ void ggml_backend_xdna_format_sha256(const unsigned char digest[GGML_XDNA_SHA256
 
 
 static bool ggml_backend_xdna_is_view_op(enum ggml_op op) {
-    ++g_m9216_calls;
     return
         op == GGML_OP_VIEW ||
         op == GGML_OP_RESHAPE ||
@@ -2630,7 +2623,6 @@ static bool ggml_backend_xdna_run_i16_f32_matmul(
             bo_c);
 
         const ert_cmd_state completion_state = ggml_backend_xdna_wait_run(run, GGML_XDNA_ERT_WAIT_LIMIT);
-    ++g_m9216_ran;
         if (completion_state != ERT_CMD_STATE_COMPLETED) {
             std::fprintf(stderr, "ggml_xdna: ggml_backend_xdna_run_i16_f32_matmul M=256 K=256 wait_state=%d expected=%d\n",
                          static_cast<int>(completion_state), static_cast<int>(ERT_CMD_STATE_COMPLETED));
