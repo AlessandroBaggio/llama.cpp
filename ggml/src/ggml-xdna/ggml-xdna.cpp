@@ -1561,6 +1561,8 @@ static unsigned long long g_xdna_cpu_delegate_calls = 0;
 // the time the scheduler bills to this split.
 static double g_xdna_single_node_ms = 0.0;
 static unsigned long long g_xdna_single_node_calls = 0;
+static double g_xdna_q8_branch_ms = 0.0;
+static unsigned long long g_xdna_q8_branch_n = 0;
 
 static void ggml_backend_xdna_free(ggml_backend_t backend) {
     auto * ctx =
@@ -1582,6 +1584,8 @@ static void ggml_backend_xdna_free(ggml_backend_t backend) {
               g_xdna_cpu_delegate_ms, g_xdna_cpu_delegate_calls);
           std::fprintf(stderr, "XDNA_SINGLE_NODE ms=%.1f calls=%llu\n",
               g_xdna_single_node_ms, g_xdna_single_node_calls);
+          std::fprintf(stderr, "XDNA_Q8_BRANCH ms=%.1f calls=%llu\n",
+              g_xdna_q8_branch_ms, g_xdna_q8_branch_n);
     }
 #endif
 
@@ -1838,6 +1842,7 @@ static enum ggml_status ggml_backend_xdna_graph_compute_single_node(
     if (src0->type == GGML_TYPE_Q8_0 && q8_ctx != nullptr && q8_ctx->q8_gate_up.available &&
         src0->ne[0] == 2560 && src0->ne[1] == 9216 &&
         src1->ne[0] == 2560 && src1->ne[1] == 1 && node->type == GGML_TYPE_F32) {
+        const auto t_q8_branch = std::chrono::steady_clock::now();
         constexpr int64_t rows = 9216;
         constexpr size_t row_bytes = 2880;          // 10 superblocks x (32 + 256)
         constexpr size_t act_bytes = 3040;          // Q8_G64, K=2560
@@ -1858,6 +1863,9 @@ static enum ggml_status ggml_backend_xdna_graph_compute_single_node(
             return GGML_STATUS_FAILED;
         }
         std::memcpy(node->data, out.data(), out.size() * sizeof(float));
+        g_xdna_q8_branch_ms += std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t_q8_branch).count();
+        g_xdna_q8_branch_n += 1;
         return GGML_STATUS_SUCCESS;
     }
 
