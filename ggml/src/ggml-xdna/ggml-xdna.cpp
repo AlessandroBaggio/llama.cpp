@@ -1583,6 +1583,20 @@ struct ggml_xdna_kernel_region {
     }
 };
 
+// Real (not GGML_XDNA_DIAG_ONLY) whole-function timers: the macro expands to
+// ((void) 0), which is how three levels of submit instrumentation compiled to nothing.
+static double g_xdna_m9216_total_ms = 0.0;
+static double g_xdna_batched_total_ms = 0.0;
+struct ggml_xdna_fn_timer {
+    double * target;
+    std::chrono::steady_clock::time_point t0;
+    explicit ggml_xdna_fn_timer(double * t) : target(t), t0(std::chrono::steady_clock::now()) {}
+    ~ggml_xdna_fn_timer() {
+        *target += std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t0).count();
+    }
+};
+
 static void ggml_backend_xdna_free(ggml_backend_t backend) {
     auto * ctx =
         static_cast<ggml_backend_xdna_backend_context *>(backend->context);
@@ -1601,6 +1615,8 @@ static void ggml_backend_xdna_free(ggml_backend_t backend) {
             (unsigned long long) ctx->hot_run_count,
             (unsigned long long) ctx->hot_q4_to_device,
               ctx->hot_submit_construct_ms);
+          std::fprintf(stderr, "XDNA_FN_TOTAL m9216_ms=%.1f batched_ms=%.1f\n",
+              g_xdna_m9216_total_ms, g_xdna_batched_total_ms);
           std::fprintf(stderr, "XDNA_CPU_DELEGATE ms=%.1f calls=%llu\n",
               g_xdna_cpu_delegate_ms, g_xdna_cpu_delegate_calls);
           std::fprintf(stderr, "XDNA_SINGLE_NODE ms=%.1f calls=%llu\n",
@@ -2938,6 +2954,7 @@ static bool ggml_backend_xdna_run_batched_shape(
         , const ggml_backend_xdna_runtime_trace_node * trace_node
 #endif
         ) {
+    ggml_xdna_fn_timer fn_timer(&g_xdna_batched_total_ms);
     constexpr size_t block_count = 10, q4_transport_block_bytes = 152;
     constexpr size_t q4_native_row_bytes = block_count * sizeof(block_q4_K);
     constexpr size_t q4_transport_row_bytes = block_count * q4_transport_block_bytes;
@@ -3204,6 +3221,7 @@ static bool ggml_backend_xdna_run_q4k_q8k_k2560_m9216(
         , const ggml_backend_xdna_runtime_trace_node * trace_node
 #endif
         , const char * node_name, int64_t k, int64_t rhs) {
+    ggml_xdna_fn_timer fn_timer(&g_xdna_m9216_total_ms);
     ++g_m9216_calls;
     constexpr size_t rows = 9216;
     constexpr int64_t elements = 2560;
