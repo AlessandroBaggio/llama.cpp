@@ -1662,7 +1662,7 @@ static void ggml_backend_xdna_free(ggml_backend_t backend) {
         if (device_ctx->active_backend_count == 0) {
             device_ctx->active_profile =
                 ggml_backend_xdna_kernel_profile::none;
-            device_ctx->active_q4_artifact_profile = ggml_xdna::q4_artifact_profile::canonical;
+            device_ctx->active_q4_artifact_profile = ggml_xdna::q4_artifact_profile::a8_16;
             device_ctx->q4_m9216_available = false;
             device_ctx->q4_m1024_available = false;
             device_ctx->q4_m4096_available = false;
@@ -2857,7 +2857,7 @@ static int ggml_backend_xdna_run_gate_up_pair(
     if (!ctx || !gate || !up || !ctx->device_context || !ctx->device_context->xrt_device ||
         !ctx->q4_m9216_available || !ctx->q4_m9216_kernel || selected_kernel == nullptr ||
         selected_hw_context == nullptr ||
-        ctx->q4_artifact_profile != ggml_xdna::q4_artifact_profile::prefetch_r2_gate_up) return bf16_selected ? -1 : 0;
+        ctx->q4_artifact_profile != ggml_xdna::q4_artifact_profile::a8_16) return bf16_selected ? -1 : 0;
     const char * inst_env = std::getenv("GGML_XDNA_GATE_UP_INSTS");
     if (!inst_env || !*inst_env) return bf16_selected ? -1 : 0;
     if (ctx->gate_up_runtime_attempted && !ctx->gate_up_runtime_initialized) return bf16_selected ? -1 : 0;
@@ -3935,7 +3935,7 @@ static bool ggml_backend_xdna_init_bf16_gate_up_kernel(
         const std::vector<char> & loaded_bytes) {
     if (ctx == nullptr || ctx->device_context == nullptr || ctx->device_context->xrt_device == nullptr ||
         ctx->device_context->q4_shared == nullptr || ctx->q4_m9216_kernel == nullptr ||
-        ctx->q4_artifact_profile != ggml_xdna::q4_artifact_profile::prefetch_r2_gate_up) {
+        ctx->q4_artifact_profile != ggml_xdna::q4_artifact_profile::a8_16) {
         std::fprintf(stderr, "ggml_xdna: BF16 Gate/Up XRT context is unavailable or incompatible\n");
         return false;
     }
@@ -4265,7 +4265,7 @@ static ggml_backend_t ggml_backend_xdna_device_init(
         backend_ctx->task369_offline_scheduler_preflight = true;
         device_ctx->task369_offline_scheduler_preflight = true;
         device_ctx->active_profile = ggml_backend_xdna_kernel_profile::q4k_q8k_k2560;
-        device_ctx->active_q4_artifact_profile = ggml_xdna::q4_artifact_profile::canonical;
+        device_ctx->active_q4_artifact_profile = ggml_xdna::q4_artifact_profile::a8_16;
         device_ctx->q4_m9216_available = true;
         ++device_ctx->active_backend_count;
         std::fprintf(stderr, "TASK369_OFFLINE_PREFLIGHT_BACKEND status=PASS xrt_open_attempts=0 npu_submissions=0\n");
@@ -4330,10 +4330,10 @@ static ggml_backend_t ggml_backend_xdna_device_init(
         backend_ctx->device_context = device_ctx;
         backend_ctx->kernel_profile = requested_profile;
         backend_ctx->xclbin_path = config.xclbin;
-        backend_ctx->q4_artifact_profile = ggml_xdna::q4_artifact_profile::canonical;
+        backend_ctx->q4_artifact_profile = ggml_xdna::q4_artifact_profile::a8_16;
         backend_ctx->device_profile_registered = true;
         device_ctx->active_profile = requested_profile;
-        device_ctx->active_q4_artifact_profile = ggml_xdna::q4_artifact_profile::canonical;
+        device_ctx->active_q4_artifact_profile = ggml_xdna::q4_artifact_profile::a8_16;
         ++device_ctx->active_backend_count;
         std::fprintf(stderr, "TASK370_FFN_STREAMS_RESOLVED q4=%s q6=%s xclbin=%s xrt_opens=0 submissions=0\n",
             config.q4_instructions.c_str(), config.q6_instructions.c_str(), config.xclbin.c_str());
@@ -4343,7 +4343,7 @@ static ggml_backend_t ggml_backend_xdna_device_init(
     if (!task352_mode && !device_ctx->xrt_session->open_device(nullptr)) return nullptr;
     if (!task352_mode) device_ctx->xrt_device = device_ctx->xrt_session->device.get();
     ggml_xdna::q4_artifact_profile requested_q4_profile =
-        ggml_xdna::q4_artifact_profile::canonical;
+        ggml_xdna::q4_artifact_profile::a8_16;
     const char * q4_profile_env = std::getenv("GGML_XDNA_Q4_PROFILE");
     if (!ggml_xdna::parse_q4_artifact_profile(q4_profile_env, &requested_q4_profile)) {
         std::fprintf(stderr, "ggml_xdna: invalid GGML_XDNA_Q4_PROFILE='%s' (expected canonical, prefetch_r2, or prefetch_r2_gate_up)\n",
@@ -4351,7 +4351,7 @@ static ggml_backend_t ggml_backend_xdna_device_init(
         return nullptr;
     }
     if (requested_profile != ggml_backend_xdna_kernel_profile::q4k_q8k_k2560 &&
-        requested_q4_profile != ggml_xdna::q4_artifact_profile::canonical) {
+        requested_q4_profile != ggml_xdna::q4_artifact_profile::a8_16) {
         std::fprintf(stderr, "ggml_xdna: GGML_XDNA_Q4_PROFILE applies only to profile=q4k_q8k_k2560\n");
         return nullptr;
     }

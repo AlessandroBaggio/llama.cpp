@@ -105,7 +105,7 @@ struct ggml_backend_xdna_context {
         ggml_backend_xdna_kernel_profile::none;
     size_t active_backend_count = 0;
     ggml_xdna::q4_artifact_profile active_q4_artifact_profile =
-        ggml_xdna::q4_artifact_profile::canonical;
+        ggml_xdna::q4_artifact_profile::a8_16;
     bool q4_m9216_available = false;
     std::shared_ptr<std::mutex> atomic_ffn_preflight_mutex = std::make_shared<std::mutex>();
     bool atomic_ffn_preflight_checked = false;
@@ -200,7 +200,7 @@ struct ggml_backend_xdna_backend_context {
     ggml_backend_xdna_kernel_profile kernel_profile =
         ggml_backend_xdna_kernel_profile::none;
     ggml_xdna::q4_artifact_profile q4_artifact_profile =
-        ggml_xdna::q4_artifact_profile::canonical;
+        ggml_xdna::q4_artifact_profile::a8_16;
 
     bool device_profile_registered = false;
     bool task369_offline_scheduler_preflight = false;

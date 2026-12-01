@@ -48,17 +48,17 @@ int main(int argc, char ** argv) {
     ggml_xdna::gate_up_variant variant{};
     const char * error = nullptr;
     if (!ggml_xdna::resolve_gate_up_variant(nullptr, nullptr,
-            ggml_xdna::q4_artifact_profile::prefetch_r2_gate_up, &variant, &error) ||
+            ggml_xdna::q4_artifact_profile::a8_16, &variant, &error) ||
         variant != ggml_xdna::gate_up_variant::fp32) return 1;
     if (!ggml_xdna::resolve_gate_up_variant("bf16", argv[1],
-            ggml_xdna::q4_artifact_profile::prefetch_r2_gate_up, &variant, &error) ||
+            ggml_xdna::q4_artifact_profile::a8_16, &variant, &error) ||
         variant != ggml_xdna::gate_up_variant::bf16) return 1;
     if (ggml_xdna::resolve_gate_up_variant("bf16", nullptr,
-            ggml_xdna::q4_artifact_profile::prefetch_r2_gate_up, &variant, &error) || error == nullptr) return 1;
+            ggml_xdna::q4_artifact_profile::a8_16, &variant, &error) || error == nullptr) return 1;
     if (ggml_xdna::resolve_gate_up_variant("bf16", argv[1],
-            ggml_xdna::q4_artifact_profile::canonical, &variant, &error) || error == nullptr) return 1;
+            ggml_xdna::q4_artifact_profile::a8_16, &variant, &error) || error == nullptr) return 1;
     if (ggml_xdna::resolve_gate_up_variant("unknown", argv[1],
-            ggml_xdna::q4_artifact_profile::prefetch_r2_gate_up, &variant, &error) || error == nullptr) return 1;
+            ggml_xdna::q4_artifact_profile::a8_16, &variant, &error) || error == nullptr) return 1;
 
     std::vector<char> bf16_bytes;
     if (!ggml_xdna::read_verified_bf16_gate_up_xclbin(argv[1], &bf16_bytes, &error) ||

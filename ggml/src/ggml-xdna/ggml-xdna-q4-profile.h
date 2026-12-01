@@ -11,20 +11,19 @@
 
 namespace ggml_xdna {
 
-// Only the A8-16 kernel family remains: one xclbin, five sequences, and the
-// FFN gate/up pair fused into a single submission. The canonical, prefetch_r2
-// and prefetch_r2_gate_up artifact sets are gone; their names are kept as
-// aliases so existing launchers do not hard-fail, and they resolve to a8_16.
-enum class q4_artifact_profile { canonical, prefetch_r2, prefetch_r2_gate_up, a8_16 };
+// Only the A8-16 kernel family exists: one xclbin, five sequences, and the FFN
+// gate/up pair fused into a single submission. The canonical, prefetch_r2 and
+// prefetch_r2_gate_up artifact sets were removed with the kernels they named.
+enum class q4_artifact_profile { a8_16 };
 
 struct q4_profile_artifacts {
     const char * name;
     const char * xclbin_sha256;
     size_t       xclbin_bytes;
-    const char * instruction_sha256[5]; // M=1024, M=2560, M=4096, M=8192, Gate/Up M=9216
+    const char * instruction_sha256[5]; // M=1024, M=4096, M=8192, M=9216, Gate/Up M=9216
 };
 
-inline const q4_profile_artifacts * q4_artifacts(q4_artifact_profile profile) {
+inline const q4_profile_artifacts * q4_artifacts(q4_artifact_profile /*profile*/) {
     // a8_16_g64.xclbin, 115294 B.
     //   [0] M=1024   [1] M=4096   [2] M=8192
     //   [3] M=9216: there is no single M=9216 sequence in this xclbin. The slot
@@ -41,29 +40,13 @@ inline const q4_profile_artifacts * q4_artifacts(q4_artifact_profile profile) {
          "69b5dcaddc3f244fd5c5eb0e5b87c46dd9d4682718e41587f2b72eca3d770356",   // M=9216: kernel provider
          "69b5dcaddc3f244fd5c5eb0e5b87c46dd9d4682718e41587f2b72eca3d770356"}   // Gate/Up: the pair
     };
-    // Explicit request only. The retired artifact sets are gone, so their names
-    // must fail at init instead of silently resolving to a profile whose xclbin
-    // and instruction hashes they were never written against.
-    return profile == q4_artifact_profile::a8_16 ? &a8_16 : nullptr;
+    return &a8_16;
 }
 
 inline bool parse_q4_artifact_profile(const char * value, q4_artifact_profile * result) {
     if (result == nullptr) return false;
-    if (value == nullptr || std::strcmp(value, "canonical") == 0) {
-        *result = q4_artifact_profile::canonical;
-        return true;
-    }
-    if (std::strcmp(value, "prefetch_r2") == 0) {
-        *result = q4_artifact_profile::prefetch_r2;
-        return true;
-    }
-    if (std::strcmp(value, "a8_16") == 0) {
+    if (value == nullptr || value[0] == '\0' || std::strcmp(value, "a8_16") == 0) {
         *result = q4_artifact_profile::a8_16;
-        return true;
-    }
-    // retired names, kept so old launchers resolve instead of failing
-    if (std::strcmp(value, "prefetch_r2_gate_up") == 0) {
-        *result = q4_artifact_profile::prefetch_r2_gate_up;
         return true;
     }
     return false;
@@ -103,7 +86,7 @@ inline bool resolve_gate_up_variant(
         if (error != nullptr) *error = "GGML_XDNA_GATE_UP_VARIANT must be fp32 or bf16";
         return false;
     }
-    if (*result == gate_up_variant::bf16 && profile != q4_artifact_profile::prefetch_r2_gate_up) {
+    if (*result == gate_up_variant::bf16 && profile != q4_artifact_profile::a8_16) {
         if (error != nullptr) *error = "BF16 Gate/Up requires GGML_XDNA_Q4_PROFILE=prefetch_r2_gate_up";
         return false;
     }
