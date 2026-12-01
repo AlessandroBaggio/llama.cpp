@@ -1565,6 +1565,8 @@ static double g_xdna_q8_branch_ms = 0.0;
 static unsigned long long g_xdna_q8_branch_n = 0;
 static double g_xdna_kernel_region_ms = 0.0;
 static unsigned long long g_xdna_kernel_region_n = 0;
+static unsigned long long g_m9216_calls = 0;
+static unsigned long long g_m9216_ran = 0;
 
 // RAII so every early return in graph_compute_single_node still closes the
 // region: mark() is called once, the destructor measures to the exit.
@@ -1605,6 +1607,8 @@ static void ggml_backend_xdna_free(ggml_backend_t backend) {
               g_xdna_q8_branch_ms, g_xdna_q8_branch_n);
           std::fprintf(stderr, "XDNA_KERNEL_REGION ms=%.1f calls=%llu\n",
               g_xdna_kernel_region_ms, g_xdna_kernel_region_n);
+          std::fprintf(stderr, "XDNA_M9216 calls=%llu ran=%llu\n",
+              g_m9216_calls, g_m9216_ran);
     }
 #endif
 
@@ -3197,6 +3201,7 @@ static bool ggml_backend_xdna_run_q4k_q8k_k2560_m9216(
         , const ggml_backend_xdna_runtime_trace_node * trace_node
 #endif
         , const char * node_name, int64_t k, int64_t rhs) {
+    ++g_m9216_calls;
     constexpr size_t rows = 9216;
     constexpr int64_t elements = 2560;
     constexpr size_t block_count = 10;
@@ -3465,6 +3470,7 @@ static bool ggml_backend_xdna_run_q4k_q8k_k2560_m9216(
                 trace_node, trace_submission_id, trace_kernel_name, "m9216", -1, run, GGML_XDNA_ERT_WAIT_LIMIT);
 #else
             const ert_cmd_state completion_state = ggml_backend_xdna_wait_run(run, GGML_XDNA_ERT_WAIT_LIMIT);
+    ++g_m9216_ran;
 #endif
             if (completion_state != ERT_CMD_STATE_COMPLETED) {
                 std::fprintf(stderr,
