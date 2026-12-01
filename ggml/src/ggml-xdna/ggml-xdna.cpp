@@ -1563,6 +1563,23 @@ static double g_xdna_single_node_ms = 0.0;
 static unsigned long long g_xdna_single_node_calls = 0;
 static double g_xdna_q8_branch_ms = 0.0;
 static unsigned long long g_xdna_q8_branch_n = 0;
+static double g_xdna_kernel_region_ms = 0.0;
+static unsigned long long g_xdna_kernel_region_n = 0;
+
+// RAII so every early return in graph_compute_single_node still closes the
+// region: mark() is called once, the destructor measures to the exit.
+struct ggml_xdna_kernel_region {
+    std::chrono::steady_clock::time_point armed{};
+    bool on = false;
+    void mark() { armed = std::chrono::steady_clock::now(); on = true; }
+    ~ggml_xdna_kernel_region() {
+        if (on) {
+            g_xdna_kernel_region_ms += std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - armed).count();
+            g_xdna_kernel_region_n += 1;
+        }
+    }
+};
 
 static void ggml_backend_xdna_free(ggml_backend_t backend) {
     auto * ctx =
@@ -1586,6 +1603,8 @@ static void ggml_backend_xdna_free(ggml_backend_t backend) {
               g_xdna_single_node_ms, g_xdna_single_node_calls);
           std::fprintf(stderr, "XDNA_Q8_BRANCH ms=%.1f calls=%llu\n",
               g_xdna_q8_branch_ms, g_xdna_q8_branch_n);
+          std::fprintf(stderr, "XDNA_KERNEL_REGION ms=%.1f calls=%llu\n",
+              g_xdna_kernel_region_ms, g_xdna_kernel_region_n);
     }
 #endif
 
@@ -1834,6 +1853,7 @@ static enum ggml_status ggml_backend_xdna_graph_compute_single_node(
 
     const struct ggml_tensor * src0 = node->src[0];
     const struct ggml_tensor * src1 = node->src[1];
+    ggml_xdna_kernel_region xdna_kernel_region;
 
     // Our kernel first: Q8_0 x Q8_G64 at M=9216, K=2560, the shape of blk.32's
     // gate and up. Placed before the Q4_K path because the two are told apart by the
@@ -2026,6 +2046,7 @@ static enum ggml_status ggml_backend_xdna_graph_compute_single_node(
         GGML_XDNA_DIAG_ONLY(++ctx->accepted_q4_nodes;)
         if (m == 9216 &&
             ctx->q4_m9216_available) {
+        xdna_kernel_region.mark();
             if (!ggml_backend_xdna_run_q4k_q8k_k2560_m9216(
                     backend,
                     q4_rows,
