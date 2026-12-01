@@ -1718,6 +1718,11 @@ static bool ggml_backend_xdna_run_batched_shape(
 #endif
         );
 
+
+static bool ggml_backend_xdna_run_matrix_shape(
+        ggml_backend_xdna_backend_context * bctx, ggml_backend_xdna_batched_state & state,
+        const void * q4_native_rows, size_t q4_native_bytes, const float * activations,
+        int64_t k, float * result, size_t dst_bytes);
 static bool ggml_backend_xdna_run_q4k_q8k_k2560_m9216(
         ggml_backend_t backend,
         const void * q4_rows,
@@ -2100,11 +2105,7 @@ static enum ggml_status ggml_backend_xdna_graph_compute_single_node(
                          : m == 2560 ? ctx->q4_m2560
                          : m == 4096 ? ctx->q4_m4096
                          : ctx->q4_m8192;
-            if (!ggml_backend_xdna_run_batched_shape(ctx, state, q4_rows, expected_q4_bytes, activations, static_cast<size_t>(k), result, expected_dst_bytes, ggml_get_name(node), k, src1->ne[1]
-#if defined(GGML_XDNA_RUNTIME_TRACE)
-                    , runtime_trace_node
-#endif
-                    )) return GGML_STATUS_FAILED;
+            if (!ggml_backend_xdna_run_matrix_shape(ctx, state, q4_rows, expected_q4_bytes, activations, k, result, expected_dst_bytes)) return GGML_STATUS_FAILED;
             ggml_backend_xdna_spotcheck_q4k(ctx, src0, src1, node, m, k);
             GGML_XDNA_DIAG_ONLY(if (m == 1024) ++ctx->batched_m1024; else if (m == 4096) ++ctx->batched_m4096; else ++ctx->batched_m8192;)
             return GGML_STATUS_SUCCESS;
@@ -3250,7 +3251,7 @@ static bool ggml_backend_xdna_run_q4k_q8k_k2560_m9216(
         rows * q4_transport_row_bytes;
 
     constexpr size_t q8_row_bytes =
-        block_count * sizeof(block_q8_K);
+        block_count * ggml_xdna::q8_g64_block_bytes;   // Q8_G64, what the a8_16 kernel reads
 
     constexpr size_t output_bytes =
         rows * sizeof(float);
@@ -3428,9 +3429,9 @@ static bool ggml_backend_xdna_run_q4k_q8k_k2560_m9216(
         {
             GGML_XDNA_DIAG_ONLY(const auto t0 = std::chrono::steady_clock::now();)
             {
-                std::vector<block_q8_K> q8_blocks(block_count);
+                std::vector<uint8_t> q8_blocks(q8_row_bytes);
                 std::memset(q8_blocks.data(), 0, q8_row_bytes);
-                quantize_row_q8_K_ref(activations, q8_blocks.data(), elements);
+                ggml_xdna::quantize_row_q8_g64(activations, q8_blocks.data(), elements);
                 std::memcpy(ctx->q4_m9216_buf_q8, q8_blocks.data(), q8_row_bytes);
             }
             GGML_XDNA_DIAG_ONLY(const auto t1 = std::chrono::steady_clock::now();)
@@ -3566,6 +3567,89 @@ static bool ggml_backend_xdna_run_q4k_q8k_k2560_m9216(
         return false;
     }
 }
+// Whole-matrix driver for the A8-16 batched shapes. The per-row driver below
+// launches one row per submission with one-row BOs, which is what the canonical
+// kernels took. The a8_16 sequences consume the whole matrix in a single launch
+// (memref<rows*1520>, memref<3040>, memref<rows*4>), so a 4-byte output BO let
+// them write past it: the spot check then read NaN for M=4096 and zero for
+// M=9216. Sizes here come from the sequence signatures, not from the old ABI.
+static bool ggml_backend_xdna_run_matrix_shape(
+        ggml_backend_xdna_backend_context * bctx,
+        ggml_backend_xdna_batched_state & state,
+        const void * q4_native_rows,
+        size_t q4_native_bytes,
+        const float * activations,
+        int64_t k,
+        float * result,
+        size_t dst_bytes) {
+    constexpr size_t block_count = 10;
+    constexpr size_t q4_transport_row_bytes = block_count * 152;
+
+    if (bctx == nullptr || bctx->device_context == nullptr ||
+        bctx->device_context->xrt_device == nullptr || state.kernel == nullptr ||
+        q4_native_rows == nullptr || activations == nullptr || result == nullptr) {
+        return false;
+    }
+
+    const size_t rows = state.rows;
+    const size_t q4_transport_bytes = rows * q4_transport_row_bytes;
+    const size_t q8_row_bytes = block_count * ggml_xdna::q8_g64_block_bytes;
+    const size_t output_bytes = rows * sizeof(float);
+
+    if (rows == 0 || static_cast<size_t>(k) != block_count * QK_K ||
+        q4_native_bytes != rows * block_count * sizeof(block_q4_K) ||
+        dst_bytes != output_bytes) {
+        return false;
+    }
+
+    auto & device = *bctx->device_context->xrt_device;
+    xrt::kernel & kernel = *state.kernel;
+    const uint32_t instruction_count = static_cast<uint32_t>(state.instructions.size());
+    const size_t instruction_bytes = static_cast<size_t>(instruction_count) * sizeof(uint32_t);
+
+    if (!state.bos_initialized) {
+        auto bo_instr = std::make_unique<xrt::bo>(device, instruction_bytes, XCL_BO_FLAGS_CACHEABLE, kernel.group_id(1));
+        auto bo_q4    = std::make_unique<xrt::bo>(device, q4_transport_bytes, XRT_BO_FLAGS_HOST_ONLY, kernel.group_id(3));
+        auto bo_q8    = std::make_unique<xrt::bo>(device, q8_row_bytes, XRT_BO_FLAGS_HOST_ONLY, kernel.group_id(4));
+        auto bo_out   = std::make_unique<xrt::bo>(device, output_bytes, XRT_BO_FLAGS_HOST_ONLY, kernel.group_id(5));
+
+        state.buf_instr = bo_instr->map<void *>();
+        state.buf_q4    = bo_q4->map<void *>();
+        state.buf_q8    = bo_q8->map<void *>();
+        state.buf_out   = bo_out->map<float *>();
+
+        std::memcpy(state.buf_instr, state.instructions.data(), instruction_bytes);
+        ggml_backend_xdna_sync_host_written_bo(*bo_instr, "matrix instruction BO");
+
+        state.instruction_count = instruction_count;
+        state.bo_instr = std::move(bo_instr);
+        state.bo_q4    = std::move(bo_q4);
+        state.bo_q8    = std::move(bo_q8);
+        state.bo_out   = std::move(bo_out);
+        state.bos_initialized = true;
+    } else if (state.instruction_count != instruction_count) {
+        std::fprintf(stderr, "ggml_xdna: matrix instruction BO mismatch for M=%zu\n", rows);
+        return false;
+    }
+
+    if (!ggml_backend_xdna_q4_cache_apply(bctx, ggml_backend_xdna_q4_shape_from_rows(rows),
+            q4_native_rows, rows, state.buf_q4)) {
+        return false;
+    }
+    ggml_backend_xdna_sync_host_written_bo(*state.bo_q4, "matrix Q4 transport");
+
+    std::memset(state.buf_q8, 0, q8_row_bytes);
+    ggml_xdna::quantize_row_q8_g64(activations, static_cast<uint8_t *>(state.buf_q8), k);
+    ggml_backend_xdna_sync_host_written_bo(*state.bo_q8, "matrix Q8 activation");
+
+    constexpr unsigned int opcode = 3;
+    auto run = kernel(opcode, *state.bo_instr, instruction_count,
+                      *state.bo_q4, *state.bo_q8, *state.bo_out);
+    run.wait();
+    state.bo_out->sync(XCL_BO_SYNC_BO_FROM_DEVICE);
+    std::memcpy(result, state.buf_out, output_bytes);
+    return true;
+}
 static bool ggml_backend_xdna_run_q4k_q8k_k2560(
         ggml_backend_t backend,
         const uint32_t * instructions,
@@ -3595,7 +3679,7 @@ static bool ggml_backend_xdna_run_q4k_q8k_k2560(
         block_count * q4_transport_block_bytes;
 
     constexpr size_t q8_row_bytes =
-        block_count * sizeof(block_q8_K);
+        block_count * ggml_xdna::q8_g64_block_bytes;   // Q8_G64, what the a8_16 kernels read
 
     if (backend == nullptr ||
         instructions == nullptr ||
@@ -3665,19 +3749,19 @@ static bool ggml_backend_xdna_run_q4k_q8k_k2560(
             sizeof(dmin));
     }
 
-    std::vector<block_q8_K> q8_blocks;
+    std::vector<uint8_t> q8_blocks;
 
     if (refresh_activation) {
-        q8_blocks.resize(block_count);
+        q8_blocks.resize(q8_row_bytes);
 
-        // quantize_row_q8_K_ref leaves bsums untouched for an
-        // all-zero block, so initialize the complete native row.
+        // quantize_row_q8_g64 writes every field, but keep the zero fill so a
+        // short activation cannot leave a stale tail in the row.
         std::memset(
             q8_blocks.data(),
             0,
             q8_row_bytes);
 
-        quantize_row_q8_K_ref(
+        ggml_xdna::quantize_row_q8_g64(
             activations,
             q8_blocks.data(),
             elements);
