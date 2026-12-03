@@ -2036,12 +2036,23 @@ static enum ggml_status ggml_backend_xdna_graph_compute_single_node(
         const size_t actual_dst_bytes =
             ggml_nbytes(node);
 
+        // The activation and the destination are one column per token, so both
+        // scale with batch_tokens. Comparing src1 against a single column was the
+        // check that silently rejected every batched node before it could reach
+        // the dispatch.
+        const size_t expected_src1_bytes =
+            f32_activation_bytes * static_cast<size_t>(batch_tokens);
+
         if (actual_q4_bytes != expected_q4_bytes ||
-            actual_src1_bytes != f32_activation_bytes ||
+            actual_src1_bytes != expected_src1_bytes ||
             actual_dst_bytes != expected_dst_bytes) {
             std::fprintf(
                 stderr,
-                "ggml_xdna: controlled Q4_K MUL_MAT has unexpected tensor byte sizes\n");
+                "ggml_xdna: controlled Q4_K MUL_MAT byte sizes q4 %zu/%zu src1 %zu/%zu dst %zu/%zu n=%lld\n",
+                actual_q4_bytes, expected_q4_bytes,
+                actual_src1_bytes, expected_src1_bytes,
+                actual_dst_bytes, expected_dst_bytes,
+                (long long) batch_tokens);
             return GGML_STATUS_FAILED;
         }
 
@@ -3618,8 +3629,22 @@ static bool ggml_backend_xdna_run_matrix_shape(
         static_cast<size_t>(k) != block_count * QK_K ||
         q4_native_bytes != rows * block_count * sizeof(block_q4_K) ||
         dst_bytes != rows * static_cast<size_t>(n_tokens) * sizeof(float)) {
+        // One named tag per condition: a single "return false" cannot say which of
+        // the five failed, and the batch profile fails only for n > 1.
+        std::fprintf(stderr,
+            "XDNA_RMS_REFUSED rows=%zu n=%lld k=%lld q4b=%zu want_q4=%zu dst=%zu want_dst=%zu"
+            " [rows0=%d nrang=%d kbad=%d q4bad=%d dstbad=%d]\n",
+            rows, (long long) n_tokens, (long long) k,
+            q4_native_bytes, rows * block_count * sizeof(block_q4_K),
+            dst_bytes, rows * static_cast<size_t>(n_tokens) * sizeof(float),
+            (int) (rows == 0),
+            (int) (n_tokens < 1 || n_tokens > static_cast<int64_t>(b_max)),
+            (int) (static_cast<size_t>(k) != block_count * QK_K),
+            (int) (q4_native_bytes != rows * block_count * sizeof(block_q4_K)),
+            (int) (dst_bytes != rows * static_cast<size_t>(n_tokens) * sizeof(float)));
         return false;
     }
+
 
     auto & device = *bctx->device_context->xrt_device;
     xrt::kernel & kernel = *state.kernel;
