@@ -39,6 +39,7 @@
 #include <atomic>
 #include <map>
 #include <mutex>
+#include <stdlib.h>   // _set_invalid_parameter_handler
 
 #if !defined(_WIN32)
 #include <unistd.h>
@@ -1662,7 +1663,16 @@ static void ggml_backend_xdna_free(ggml_backend_t backend) {
         if (device_ctx->active_backend_count == 0) {
             device_ctx->active_profile =
                 ggml_backend_xdna_kernel_profile::none;
-            device_ctx->active_q4_artifact_profile = ggml_xdna::q4_artifact_profile::a8_16;
+            // The profile records what the user selected, not what is mounted: the
+            // loader registers and drops a probe backend before the real one, and a
+            // hardcoded reset here silently turned a8_16_batch into a8_16 for every
+            // later supports_op and shape guard. Only the availability flags below
+            // describe mounted artefacts and are correctly cleared.
+            {
+                ggml_xdna::q4_artifact_profile selected = ggml_xdna::q4_artifact_profile::a8_16;
+                ggml_xdna::parse_q4_artifact_profile(std::getenv("GGML_XDNA_Q4_PROFILE"), &selected);
+                device_ctx->active_q4_artifact_profile = selected;
+            }
             device_ctx->q4_m9216_available = false;
             device_ctx->q4_m1024_available = false;
             device_ctx->q4_m4096_available = false;
@@ -1951,21 +1961,30 @@ static enum ggml_status ggml_backend_xdna_graph_compute_single_node(
         // node here first. Kept as a comment rather than deleted code: the loop
         // is what produced one dispatch per token, and its removal is the change.
 
+        // The batched profile carries up to eight tokens per element, so a
+        // multi-column RHS is shape-correct there; the caller slices anything
+        // wider. Every other profile keeps the single-column contract that this
+        // path was validated with.
+        auto * const bctx = static_cast<ggml_backend_xdna_backend_context *>(backend->context);
+        const bool batch_profile =
+            (bctx != nullptr && bctx->q4_artifact_profile == ggml_xdna::q4_artifact_profile::a8_16_batch) ||
+            (bctx != nullptr && bctx->device_context != nullptr &&
+             bctx->device_context->active_q4_artifact_profile == ggml_xdna::q4_artifact_profile::a8_16_batch);
         if (src0->ne[0] != k ||
             m <= 0 ||
             src0->ne[2] != 1 ||
             src0->ne[3] != 1 ||
             src1->ne[0] != k ||
-            src1->ne[1] != 1 ||
+            (batch_profile ? (src1->ne[1] < 1 || src1->ne[1] > 8) : (src1->ne[1] != 1)) ||
             src1->ne[2] != 1 ||
             src1->ne[3] != 1 ||
             node->ne[0] != m ||
-            node->ne[1] != 1 ||
+            node->ne[1] != src1->ne[1] ||
             node->ne[2] != 1 ||
             node->ne[3] != 1) {
             std::fprintf(
                 stderr,
-                "ggml_xdna: controlled Q4_K MUL_MAT requires [2560,M] x [2560,1] -> [M,1]\n");
+                "ggml_xdna: controlled Q4_K MUL_MAT requires [2560,M] x [2560,N<=8] -> [M,N]\n");
             return GGML_STATUS_FAILED;
         }
 
@@ -4357,11 +4376,62 @@ ggml_backend_xdna_init_q4k_q8k_k2560_m9216(
         return false;
     }
 }
+// __fastfail bypasses SEH, vectored handlers and signal(SIGABRT): by the time it
+// raises, nothing can observe it. std::terminate and the CRT invalid-parameter
+// path both run *before* the fail, so they are the only hooks that can print.
+// No allocation, no std::string, no iostream: this runs while the process is
+// already dying, and a second exception here would replace the dump with silence.
+static void ggml_backend_xdna_terminate_dump() {
+    std::fprintf(stderr, "\nXDNA_TERMINATE: process is terminating\n");
+    if (auto eptr = std::current_exception()) {
+        try {
+            std::rethrow_exception(eptr);
+        } catch (const std::exception & e) {
+            std::fprintf(stderr, "XDNA_TERMINATE what: %s\n", e.what());
+        } catch (...) {
+            std::fprintf(stderr, "XDNA_TERMINATE what: (non-std exception)\n");
+        }
+    } else {
+        std::fprintf(stderr, "XDNA_TERMINATE what: (no active exception)\n");
+    }
+    void * frames[32] = {};
+    const unsigned short n = CaptureStackBackTrace(0, 32, frames, nullptr);
+    for (unsigned short i = 0; i < n; ++i) {
+        std::fprintf(stderr, "XDNA_TERMINATE frame[%u] %p\n", (unsigned) i, frames[i]);
+    }
+    std::fflush(stderr);
+    std::abort();
+}
+
+static void ggml_backend_xdna_invalid_parameter(const wchar_t *, const wchar_t *,
+                                                const wchar_t *, unsigned int line,
+                                                uintptr_t) {
+    std::fprintf(stderr, "XDNA_INVALID_PARAM line=%u\n", line);
+    void * frames[32] = {};
+    const unsigned short n = CaptureStackBackTrace(0, 32, frames, nullptr);
+    for (unsigned short i = 0; i < n; ++i) {
+        std::fprintf(stderr, "XDNA_INVALID_PARAM frame[%u] %p\n", (unsigned) i, frames[i]);
+    }
+    std::fflush(stderr);
+    std::abort();
+}
+
+static void ggml_backend_xdna_install_crash_hooks() {
+    static std::atomic<bool> installed{false};
+    if (installed.exchange(true)) return;
+    std::set_terminate(ggml_backend_xdna_terminate_dump);
+    _set_invalid_parameter_handler(ggml_backend_xdna_invalid_parameter);
+}
+
 static ggml_backend_t ggml_backend_xdna_device_init(
         ggml_backend_dev_t dev,
         const char * params) {
+    // Installed before anything touches the device: the fastfail happens during
+    // model load, so an hook registered later would miss it entirely.
+    ggml_backend_xdna_install_crash_hooks();
     ggml_backend_xdna_context * device_ctx =
         ggml_backend_xdna_get_context(dev);
+
 
 #if defined(GGML_XDNA_TASK352_ONE_SHOT)
     const bool task352_mode = params != nullptr && std::strcmp(params, "task352-atomic-ffn-q4-one-shot") == 0;
@@ -4893,9 +4963,11 @@ static bool ggml_backend_xdna_device_supports_op(
 
     if (op == nullptr) return false;
 
-    if (ggml_backend_xdna_bo_buft_enabled()) {
-        if (std::getenv("GGML_XDNA_CENSUS") != nullptr && op->op == GGML_OP_MUL_MAT &&
-            op->src[0] != nullptr && op->src[1] != nullptr) {
+    // The census must run on every path, not only when the backend owns the
+    // buffers: it is the only place that shows what ne[1] the scheduler offers,
+    // and that number decides whether a batched dispatch is even reachable.
+    if (std::getenv("GGML_XDNA_CENSUS") != nullptr && op->op == GGML_OP_MUL_MAT &&
+        op->src[0] != nullptr && op->src[1] != nullptr) {
             static std::set<std::string> so_seen;
             char k1[384];
             std::snprintf(k1, sizeof(k1), "%s <- %s type=%d K=%lld M=%lld N=%lld buf=%s",
@@ -4911,6 +4983,7 @@ static bool ggml_backend_xdna_device_supports_op(
                 std::fprintf(stderr, "XDNA_SO_CENSUS %s\n", k1);
             }
         }
+    if (ggml_backend_xdna_bo_buft_enabled()) {
         // Only the matmul is claimed. The old code claimed 19 ops because the BO
         // buffer type is not host-visible, and ggml-backend aborts when a node is
         // placed on a backend that cannot run it with a non-host buffer. That
@@ -4938,6 +5011,18 @@ static bool ggml_backend_xdna_device_supports_op(
             // tensor whose backend rejects the op. These must stay claimed.
             case GGML_OP_NONE: case GGML_OP_RESHAPE: case GGML_OP_VIEW:
             case GGML_OP_PERMUTE: case GGML_OP_TRANSPOSE: case GGML_OP_CONT:
+            // GGML_OP_SCALE is not metadata, but it is not ours either: the loader
+            // asks for it on cache_r_l0, the recurrent DeltaNet state, once that
+            // tensor sits in an AIE2_XRT buffer. compute_single_node rejects it and
+            // the CPU delegate at graph_compute runs it in place on the same mapped
+            case GGML_OP_SCALE:
+            // CPY is the loader copying into the same pre-allocated state tensor.
+            // compute_single_node rejects it and the CPU delegate runs it in place
+            // on the mapped BO, so it is routed, not orphaned.
+            case GGML_OP_CPY:
+            // Row reads and writes of the recurrent caches. Same routing: the kernel
+            // has no handler, the CPU delegate executes them on the mapped BO.
+            case GGML_OP_SET_ROWS: case GGML_OP_GET_ROWS:
                 return true;
             default:
                 break;
@@ -5008,6 +5093,12 @@ static bool ggml_backend_xdna_device_supports_op(
                 m == 1024 ? device_ctx->q4_m1024_available :
                 m == 4096 ? device_ctx->q4_m4096_available :
                 m == 8192 ? device_ctx->q4_m8192_available : false;
+            // The batched profile carries up to eight tokens per element, so a
+            // multi-column RHS is the normal case there, not a shape error. Every
+            // other profile still requires one column and keeps R06.
+            const bool batched_rhs_ok =
+                device_ctx->active_q4_artifact_profile == ggml_xdna::q4_artifact_profile::a8_16_batch &&
+                src1->ne[1] >= 1 && src1->ne[1] <= 8;
             const char * reason = nullptr;
             if (src0->type != GGML_TYPE_Q4_K) {
                 reason = "R02_SRC0_NOT_Q4_K";
@@ -5017,13 +5108,13 @@ static bool ggml_backend_xdna_device_supports_op(
                 reason = "R04_DST_NOT_F32";
             } else if (src0->ne[0] != k) {
                 reason = "R05_K_NOT_2560";
-            } else if (src1->ne[1] != 1) {
+            } else if (src1->ne[1] != 1 && !batched_rhs_ok) {
                 reason = "R06_RHS_COLS_NOT_1";
-    } else if (m == 9216) {
+            } else if (m == 9216) {
                 reason = "R13_FFN_SUBGRAPH_REQUIRES_ATOMIC_SCHEDULER_OWNERSHIP";
     } else if (!artifact_available || !ggml_xdna_ffn::scheduler_allows_q4_matvec(m)) {
                 reason = "R07_M_NOT_WHITELISTED";
-            } else if (src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[0] != k || src1->ne[2] != 1 || src1->ne[3] != 1 || op->ne[0] != m || op->ne[1] != 1 || op->ne[2] != 1 || op->ne[3] != 1) {
+            } else if (src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[0] != k || src1->ne[2] != 1 || src1->ne[3] != 1 || op->ne[0] != m || op->ne[1] != src1->ne[1] || op->ne[2] != 1 || op->ne[3] != 1) {
                 reason = "R12_OTHER_SHAPE";
             } else if (!ggml_is_contiguous(src0)) {
                 reason = "R08_SRC0_LAYOUT_NOT_NATIVE";
