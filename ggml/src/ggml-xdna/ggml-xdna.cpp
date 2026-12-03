@@ -1568,6 +1568,7 @@ static double g_xdna_kernel_region_ms = 0.0;
 static unsigned long long g_xdna_kernel_region_n = 0;
 static unsigned long long g_m9216_calls = 0;
 static unsigned long long g_m9216_ran = 0;
+static unsigned long long g_gate_up_fused = 0;
 
 // RAII so every early return in graph_compute_single_node still closes the
 // region: mark() is called once, the destructor measures to the exit.
@@ -1626,8 +1627,8 @@ static void ggml_backend_xdna_free(ggml_backend_t backend) {
               g_xdna_q8_branch_ms, g_xdna_q8_branch_n);
           std::fprintf(stderr, "XDNA_KERNEL_REGION ms=%.1f calls=%llu\n",
               g_xdna_kernel_region_ms, g_xdna_kernel_region_n);
-          std::fprintf(stderr, "XDNA_M9216 calls=%llu ran=%llu\n",
-              g_m9216_calls, g_m9216_ran);
+          std::fprintf(stderr, "XDNA_M9216 calls=%llu ran=%llu gate_up_fused=%llu\n",
+              g_m9216_calls, g_m9216_ran, g_gate_up_fused);
     }
 #endif
 
@@ -1864,6 +1865,18 @@ static void ggml_backend_xdna_spotcheck_q4k(
     std::fprintf(stderr, "%s M=%lld worst=%g\n",
                  is_last_col ? "XDNA_SPOTCHECK_PREFILL_LASTCOL" : "XDNA_SPOTCHECK", static_cast<long long>(m),
                  static_cast<double>(worst));
+}
+
+// The batch stream writes eight token slots per output row; GGML stores one row vector per token.
+static void ggml_backend_xdna_copy_batch_output(
+        float * dst, const float * src, size_t rows, size_t tokens) {
+    constexpr size_t token_slots = 8;
+    GGML_ASSERT(tokens >= 1 && tokens <= token_slots);
+    for (size_t t = 0; t < tokens; ++t) {
+        for (size_t r = 0; r < rows; ++r) {
+            dst[t * rows + r] = src[r * token_slots + t];
+        }
+    }
 }
 
 static enum ggml_status ggml_backend_xdna_graph_compute_single_node(
@@ -2287,7 +2300,8 @@ static bool ggml_backend_xdna_gate_up_names_match(const char * gate_name, const 
     return *gate_layer != '\0' && std::strcmp(gate_layer, up_layer) == 0;
 }
 
-static bool ggml_backend_xdna_gate_up_nodes_eligible(const ggml_tensor * gate, const ggml_tensor * up) {
+static bool ggml_backend_xdna_gate_up_nodes_eligible(
+        const ggml_tensor * gate, const ggml_tensor * up, int64_t max_tokens) {
     constexpr int64_t k = 2560, m = 9216;
     if (!gate || !up || gate->op != GGML_OP_MUL_MAT || up->op != GGML_OP_MUL_MAT ||
         !ggml_backend_xdna_gate_up_names_match(ggml_get_name(gate), ggml_get_name(up)) ||
@@ -2299,15 +2313,16 @@ static bool ggml_backend_xdna_gate_up_nodes_eligible(const ggml_tensor * gate, c
         gate->src[1]->type != GGML_TYPE_F32 || gate->type != GGML_TYPE_F32 || up->type != GGML_TYPE_F32 ||
         gate->src[0]->ne[0] != k || up->src[0]->ne[0] != k ||
         gate->src[0]->ne[1] != m || up->src[0]->ne[1] != m ||
-        gate->src[1]->ne[0] != k || gate->src[1]->ne[1] != 1 ||
-        gate->ne[0] != m || gate->ne[1] != 1 || up->ne[0] != m || up->ne[1] != 1 ||
+        gate->src[1]->ne[0] != k || gate->src[1]->ne[1] < 1 || gate->src[1]->ne[1] > max_tokens ||
+        gate->ne[0] != m || up->ne[0] != m || gate->ne[1] != gate->src[1]->ne[1] || up->ne[1] != gate->ne[1] ||
         !ggml_is_contiguous(gate->src[0]) || !ggml_is_contiguous(up->src[0]) ||
         gate->src[0]->ne[2] != 1 || gate->src[0]->ne[3] != 1 || up->src[0]->ne[2] != 1 || up->src[0]->ne[3] != 1 ||
         gate->src[1]->ne[2] != 1 || gate->src[1]->ne[3] != 1 || gate->ne[2] != 1 || gate->ne[3] != 1 || up->ne[2] != 1 || up->ne[3] != 1 ||
         gate->src[0]->nb[1] != 10 * sizeof(block_q4_K) || up->src[0]->nb[1] != 10 * sizeof(block_q4_K) ||
         gate->src[1]->nb[1] != k * sizeof(float) || gate->nb[0] != sizeof(float) || up->nb[0] != sizeof(float) ||
         ggml_nbytes(gate->src[0]) != m * 10 * sizeof(block_q4_K) || ggml_nbytes(up->src[0]) != m * 10 * sizeof(block_q4_K) ||
-        ggml_nbytes(gate->src[1]) != k * sizeof(float) || ggml_nbytes(gate) != m * sizeof(float) || ggml_nbytes(up) != m * sizeof(float) ||
+        ggml_nbytes(gate->src[1]) != k * sizeof(float) * gate->ne[1] ||
+        ggml_nbytes(gate) != m * sizeof(float) * gate->ne[1] || ggml_nbytes(up) != ggml_nbytes(gate) ||
         !ggml_is_contiguous(gate->src[1]) || !ggml_is_contiguous(gate) || !ggml_is_contiguous(up)) return false;
     return true;
 }
@@ -2377,7 +2392,8 @@ static enum ggml_status ggml_backend_xdna_graph_compute(
         const char * fusion_env = std::getenv("GGML_XDNA_GATE_UP_FUSION");
         if (fusion_env != nullptr && std::strcmp(fusion_env, "1") == 0 && i + 1 < n_nodes) {
             struct ggml_tensor * mate = ggml_graph_node(cgraph, i + 1);
-            if (ctx->q4_m9216_available && ggml_backend_xdna_gate_up_nodes_eligible(node, mate)) {
+            const int64_t max_tokens = ctx->q4_artifact_profile == ggml_xdna::q4_artifact_profile::a8_16_batch ? 8 : 1;
+            if (ctx->q4_m9216_available && ggml_backend_xdna_gate_up_nodes_eligible(node, mate, max_tokens)) {
                 const int fused = ggml_backend_xdna_run_gate_up_pair(
                     static_cast<ggml_backend_xdna_backend_context *>(backend->context), node, mate);
                 if (fused < 0) {
@@ -2385,6 +2401,7 @@ static enum ggml_status ggml_backend_xdna_graph_compute(
                     return GGML_STATUS_FAILED;
                 }
                 if (fused > 0) {
+                    ++g_gate_up_fused;
                     ++compute_nodes;
                     GGML_XDNA_DIAG_ONLY(ctx->accepted_q4_nodes += 2;)
                     ++compute_nodes;
@@ -2871,20 +2888,25 @@ static int ggml_backend_xdna_run_gate_up_pair(
         ggml_backend_xdna_backend_context * ctx, const ggml_tensor * gate, const ggml_tensor * up) {
     constexpr size_t rows = 9216, k = 2560;
     constexpr size_t q4_one = rows * 10 * 152, q4_both = 2 * q4_one;
-    constexpr size_t q8_bytes = 10 * sizeof(block_q8_K), out_one = rows * sizeof(float);
-    constexpr size_t inst_bytes = 378228;
+    constexpr size_t q8_token_bytes = 10 * ggml_xdna::q8_g64_block_bytes;
+    constexpr size_t q8_tail_offset = 8 * q8_token_bytes;
+    const bool batching = ctx != nullptr && ctx->q4_artifact_profile == ggml_xdna::q4_artifact_profile::a8_16_batch;
+    const size_t q8_bytes = batching ? q8_tail_offset + 16 : 10 * sizeof(block_q8_K);
+    const size_t out_one_bytes = rows * sizeof(float) * (batching ? 8 : 1);
+    const size_t inst_bytes = batching ? 189876 : 378228;
     constexpr uint32_t opcode = 3;
     const bool bf16_selected = ctx != nullptr && ctx->gate_up_selected_variant == ggml_xdna::gate_up_variant::bf16;
+    const auto * artifacts = batching ? ggml_xdna::q4_artifacts(ctx->q4_artifact_profile) : nullptr;
     const char * xclbin_sha = bf16_selected ? ctx->gate_up_bf16_xclbin_sha256.c_str() :
-        "6c8d80d654a981afeea2457d0974086c92b423c1b58a612dc506b62af3f15766";
-    constexpr const char * inst_sha = "0eb1a652b48c4951a30804e975a0788081402b965db828a874969bbfd159705c";
+        batching ? artifacts->xclbin_sha256 : "6c8d80d654a981afeea2457d0974086c92b423c1b58a612dc506b62af3f15766";
+    const char * inst_sha = batching ? artifacts->instruction_sha256[5] :
+        "0eb1a652b48c4951a30804e975a0788081402b965db828a874969bbfd159705c";
     xrt::kernel * selected_kernel = ctx == nullptr ? nullptr : (bf16_selected ? ctx->gate_up_bf16_kernel.get() : ctx->q4_m9216_kernel.get());
 
     xrt::hw_context * selected_hw_context = ctx == nullptr ? nullptr : (bf16_selected ? ctx->gate_up_bf16_hw_context.get() : ctx->q4_m9216_hw_context.get());
     if (!ctx || !gate || !up || !ctx->device_context || !ctx->device_context->xrt_device ||
         !ctx->q4_m9216_available || !ctx->q4_m9216_kernel || selected_kernel == nullptr ||
-        selected_hw_context == nullptr ||
-        ctx->q4_artifact_profile != ggml_xdna::q4_artifact_profile::a8_16) return bf16_selected ? -1 : 0;
+        selected_hw_context == nullptr || (batching && bf16_selected)) return bf16_selected ? -1 : 0;
     const char * inst_env = std::getenv("GGML_XDNA_GATE_UP_INSTS");
     if (!inst_env || !*inst_env) return bf16_selected ? -1 : 0;
     if (ctx->gate_up_runtime_attempted && !ctx->gate_up_runtime_initialized) return bf16_selected ? -1 : 0;
@@ -2892,23 +2914,23 @@ static int ggml_backend_xdna_run_gate_up_pair(
     bool submitted = false;
     try {
         if (!ctx->gate_up_runtime_initialized) {
-            unsigned char digest[GGML_XDNA_SHA256_DIGEST_SIZE];
-            char hex[GGML_XDNA_SHA256_DIGEST_SIZE * 2 + 1];
-            if (!ggml_backend_xdna_hash_file_sha256(inst_env, digest)) return bf16_selected ? -1 : 0;
-            ggml_backend_xdna_format_sha256(digest, hex);
-            if (std::strcmp(hex, inst_sha) != 0) return bf16_selected ? -1 : 0;
             std::ifstream file(inst_env, std::ios::binary | std::ios::ate);
             if (!file || file.tellg() != static_cast<std::streamsize>(inst_bytes)) return bf16_selected ? -1 : 0;
             ctx->gate_up_instructions.resize(inst_bytes / sizeof(uint32_t));
             file.seekg(0);
             if (!file.read(reinterpret_cast<char *>(ctx->gate_up_instructions.data()), inst_bytes)) return bf16_selected ? -1 : 0;
+            unsigned char digest[GGML_XDNA_SHA256_DIGEST_SIZE];
+            char hex[GGML_XDNA_SHA256_DIGEST_SIZE * 2 + 1];
+            ggml_xdna_sha256_hash(digest, reinterpret_cast<const unsigned char *>(ctx->gate_up_instructions.data()), inst_bytes);
+            ggml_backend_xdna_format_sha256(digest, hex);
+            if (std::strcmp(hex, inst_sha) != 0) return bf16_selected ? -1 : 0;
             ctx->gate_up_group_instr = selected_kernel->group_id(1);
             ctx->gate_up_group_q4 = selected_kernel->group_id(3);
             ctx->gate_up_group_q8 = selected_kernel->group_id(4);
             ctx->gate_up_group_out = selected_kernel->group_id(5);
             ctx->gate_up_bo_instr = std::make_unique<xrt::bo>(*selected_hw_context, inst_bytes, xrt::bo::flags::cacheable, ctx->gate_up_group_instr);
             ctx->gate_up_bo_q8 = std::make_unique<xrt::bo>(*selected_hw_context, q8_bytes, xrt::bo::flags::host_only, ctx->gate_up_group_q8);
-            ctx->gate_up_bo_out = std::make_unique<xrt::bo>(*selected_hw_context, 2 * out_one, xrt::bo::flags::host_only, ctx->gate_up_group_out);
+            ctx->gate_up_bo_out = std::make_unique<xrt::bo>(*selected_hw_context, 2 * out_one_bytes, xrt::bo::flags::host_only, ctx->gate_up_group_out);
             std::memcpy(ctx->gate_up_bo_instr->map<void *>(), ctx->gate_up_instructions.data(), inst_bytes);
             ctx->gate_up_buf_q8 = ctx->gate_up_bo_q8->map<void *>();
             ctx->gate_up_buf_out = ctx->gate_up_bo_out->map<float *>();
@@ -2941,10 +2963,19 @@ static int ggml_backend_xdna_run_gate_up_pair(
             ctx->gate_up_weight_bo_bytes += q4_both;
             q4bo = it->second.bo.get();
         }
-        std::vector<block_q8_K> q8(10);
-        std::memset(q8.data(), 0, q8_bytes);
-        quantize_row_q8_K_ref(static_cast<const float *>(gate->src[1]->data), q8.data(), k);
-        std::memcpy(ctx->gate_up_buf_q8, q8.data(), q8_bytes);
+        const auto * activations = static_cast<const float *>(gate->src[1]->data);
+        const auto tokens = static_cast<uint32_t>(gate->ne[1]);
+        GGML_ASSERT(tokens >= 1 && tokens <= (batching ? 8u : 1u));
+        std::memset(ctx->gate_up_buf_q8, 0, q8_bytes);
+        if (batching) {
+            auto * packed = static_cast<uint8_t *>(ctx->gate_up_buf_q8);
+            for (size_t t = 0; t < tokens; ++t) {
+                ggml_xdna::quantize_row_q8_g64(activations + t * k, packed + t * q8_token_bytes, k);
+            }
+            std::memcpy(packed + q8_tail_offset, &tokens, sizeof(tokens));
+        } else {
+            quantize_row_q8_K_ref(activations, static_cast<block_q8_K *>(ctx->gate_up_buf_q8), k);
+        }
         ggml_backend_xdna_sync_host_written_bo(*ctx->gate_up_bo_q8, "DEV-22 shared Q8 activation BO");
         GGML_XDNA_DIAG_ONLY(const auto gate_up_submit_start = std::chrono::steady_clock::now();)
         auto run = (*selected_kernel)(opcode, *ctx->gate_up_bo_instr,
@@ -2958,11 +2989,17 @@ static int ggml_backend_xdna_run_gate_up_pair(
         if (state != ERT_CMD_STATE_COMPLETED) return -1;
         GGML_XDNA_DIAG_ONLY(++ctx->run_completed;)
         ctx->gate_up_bo_out->sync(XCL_BO_SYNC_BO_FROM_DEVICE);
-        std::memcpy(gate->data, ctx->gate_up_buf_out, out_one);
-        std::memcpy(up->data, ctx->gate_up_buf_out + rows, out_one);
+        if (batching) {
+            ggml_backend_xdna_copy_batch_output(static_cast<float *>(gate->data), ctx->gate_up_buf_out, rows, tokens);
+            ggml_backend_xdna_copy_batch_output(static_cast<float *>(up->data),
+                ctx->gate_up_buf_out + out_one_bytes / sizeof(float), rows, tokens);
+        } else {
+            std::memcpy(gate->data, ctx->gate_up_buf_out, out_one_bytes);
+            std::memcpy(up->data, ctx->gate_up_buf_out + rows, out_one_bytes);
+        }
         ++ctx->gate_up_pairs_fused;
-        std::fprintf(stderr, "XDNA_GATE_UP_DISPATCH variant=%s gate_node=%s up_node=%s M=9216 K=2560 rhs=1 kernel=%s xclbin_sha256=%s instruction_sha256=%s\n",
-            ggml_xdna::gate_up_variant_name(ctx->gate_up_selected_variant), ggml_get_name(gate), ggml_get_name(up),
+        std::fprintf(stderr, "XDNA_GATE_UP_DISPATCH variant=%s gate_node=%s up_node=%s M=9216 K=2560 rhs=%u kernel=%s xclbin_sha256=%s instruction_sha256=%s\n",
+            ggml_xdna::gate_up_variant_name(ctx->gate_up_selected_variant), ggml_get_name(gate), ggml_get_name(up), tokens,
             bf16_selected ? ctx->gate_up_bf16_kernel->get_name().c_str() : ctx->kernel_name.c_str(), xclbin_sha, inst_sha);
 
         return 1;
@@ -3589,26 +3626,10 @@ static bool ggml_backend_xdna_run_q4k_q8k_k2560_m9216(
             }
             GGML_XDNA_DIAG_ONLY(++ctx->output_from_device;)
             if (!batching) {
-            std::memcpy(result, ctx->q4_m9216_buf_out, output_bytes);
-        } else {
-            // the kernel writes out[col*chunks*128 + chunk*128 + row*8 + token],
-            // one token's stride inside a row, while the node wants
-            // [token][col][chunk][row]. Copying the buffer straight across gives
-            // a plausible wrong answer, not a crash: the graph still generates
-            // text, just the wrong text.
-            const size_t chunks = (rows / 4) / 32;
-            const float * tiled = ctx->q4_m9216_buf_out;
-            for (int64_t token = 0; token < rhs; ++token) {
-                for (size_t col = 0; col < 4; ++col) {
-                    for (size_t chunk = 0; chunk < chunks; ++chunk) {
-                        for (size_t row = 0; row < 32; ++row) {
-                            result[static_cast<size_t>(token) * rows + col * (rows / 4) + chunk * 32 + row] =
-                                tiled[col * chunks * 256 + chunk * 256 + row * 8 + static_cast<size_t>(token)];
-                        }
-                    }
-                }
+                std::memcpy(result, ctx->q4_m9216_buf_out, output_bytes);
+            } else {
+                ggml_backend_xdna_copy_batch_output(result, ctx->q4_m9216_buf_out, rows, static_cast<size_t>(rhs));
             }
-        }
 #if defined(GGML_XDNA_RUNTIME_TRACE)
             if (trace_node != nullptr) ggml_backend_xdna_runtime_trace_event(*trace_node, trace_submission_id, trace_kernel_name, "m9216", -1, "RESULT_COPY_DONE", "ERT_CMD_STATE_COMPLETED");
 #endif
@@ -3665,7 +3686,7 @@ static bool ggml_backend_xdna_run_matrix_shape(
     // geometry does not depend on the batch and never needs re-initialising.
     const size_t token_bytes = block_count * ggml_xdna::q8_g64_block_bytes;   // 3040
     const size_t tail_off    = b_max * token_bytes;                          // 24320
-    const size_t q8_row_bytes   = tail_off + sizeof(int32_t);                // 24336
+    const size_t q8_row_bytes = tail_off + 16;   // ABI: count plus 12 bytes of padding
     const size_t out_bo_bytes     = rows * b_max * sizeof(float);   // the BO, not the dst
 
     if (rows == 0 || n_tokens < 1 || n_tokens > static_cast<int64_t>(b_max) ||
@@ -3745,26 +3766,7 @@ static bool ggml_backend_xdna_run_matrix_shape(
                       *state.bo_q4, *state.bo_q8, *state.bo_out);
     run.wait();
     state.bo_out->sync(XCL_BO_SYNC_BO_FROM_DEVICE);
-    // De-tile: only the n_tokens live slots are copied. The exit DMA rewrites the
-    // whole buffer, so an unwritten slot holds zeros rather than a sentinel, and
-    // copying all eight at n_tokens < 8 would hand ggml zero-filled tokens.
-    const int64_t chunks = static_cast<int64_t>(rows / 4) / 32;
-    const int64_t col_stride = chunks * 128;
-    for (int64_t col = 0; col < 4; ++col) {
-        for (int64_t chunk = 0; chunk < chunks; ++chunk) {
-            for (int64_t row = 0; row < 16; ++row) {
-                const size_t dst_row = static_cast<size_t>(col) * static_cast<size_t>(rows / 4) +
-                                       static_cast<size_t>(chunk) * 16 + static_cast<size_t>(row);
-                const size_t src_base = static_cast<size_t>(col) * static_cast<size_t>(col_stride) +
-                                        static_cast<size_t>(chunk) * 128 +
-                                        static_cast<size_t>(row) * b_max;
-                for (int64_t t = 0; t < n_tokens; ++t) {
-                    result[dst_row + static_cast<size_t>(t) * rows] =
-                        state.buf_out[src_base + static_cast<size_t>(t)];
-                }
-            }
-        }
-    }
+    ggml_backend_xdna_copy_batch_output(result, state.buf_out, rows, static_cast<size_t>(n_tokens));
     return true;
     } catch (const std::exception & e) {
         std::fprintf(stderr, "ggml_xdna: M=%zu batched dispatch failed: %s\n", rows, e.what());
@@ -4774,7 +4776,7 @@ static ggml_backend_t ggml_backend_xdna_device_init(
                 backend_ctx->kernel_name.c_str());
         }
         std::fprintf(stderr,
-            "XDNA_Q4_STREAMS_VALIDATED profile=%s m1024_sha256=%s m4096_sha256=%s m8192_sha256=%s m9216_sha256=%s gate_up_m9216_sha256=%s\n",
+            "XDNA_Q4_STREAMS_VALIDATED profile=%s m1024=%s m2560=%s m4096=%s m8192=%s m9216=%s gate_up=%s\n",
             selected_artifacts->name, selected_artifacts->instruction_sha256[0], selected_artifacts->instruction_sha256[1],
             selected_artifacts->instruction_sha256[2], selected_artifacts->instruction_sha256[3],
             selected_artifacts->instruction_sha256[4], selected_artifacts->instruction_sha256[5]);
@@ -5092,6 +5094,9 @@ static bool ggml_backend_xdna_device_supports_op(
             // has no handler, the CPU delegate executes them on the mapped BO.
             case GGML_OP_SET_ROWS: case GGML_OP_GET_ROWS:
                 return true;
+            case GGML_OP_GATED_DELTA_NET:
+                // Keep llama.cpp's fused GDN on the layer's backend via the CPU delegate.
+                return device_ctx->cpu_internal && ggml_backend_supports_op(device_ctx->cpu_internal.get(), op);
             default:
                 break;
         }
