@@ -2087,7 +2087,7 @@ static enum ggml_status ggml_backend_xdna_graph_compute_single_node(
                     q4_rows,
                     expected_q4_bytes,
                     activations,
-                    static_cast<size_t>(k),
+                    static_cast<size_t>(k) * static_cast<size_t>(src1->ne[1]),
                     result,
                     expected_dst_bytes
 #if defined(GGML_XDNA_RUNTIME_TRACE)
@@ -3283,8 +3283,11 @@ static bool ggml_backend_xdna_run_q4k_q8k_k2560_m9216(
         activations == nullptr ||
         result == nullptr ||
         q4_rows_bytes != rows * q4_native_row_bytes ||
-        activation_elements != static_cast<size_t>(elements) ||
-        result_bytes != output_bytes) {
+        // both scale with the number of columns: the batched element carries up
+        // to eight activations and returns one row per column, while the weights
+        // stay one transport row per output row.
+        activation_elements != static_cast<size_t>(elements) * static_cast<size_t>(rhs) ||
+        result_bytes != output_bytes * static_cast<size_t>(rhs)) {
         std::fprintf(
             stderr,
             "ggml_xdna: invalid M=9216 multi-row Q4_K x Q8_K arguments\n");
@@ -3306,6 +3309,16 @@ static bool ggml_backend_xdna_run_q4k_q8k_k2560_m9216(
             "ggml_xdna: M=9216 multi-row fast path is not initialized\n");
         return false;
     }
+
+    // the batched profile's @q8 element is eight rows plus the token tail, and
+    // its output element is eight rows of floats; the single-column profile
+    // collapses both to what they were
+    const bool batching =
+        ctx->device_context != nullptr &&
+        ctx->device_context->active_q4_artifact_profile ==
+            ggml_xdna::q4_artifact_profile::a8_16_batch;
+    const size_t q8_element_bytes = batching ? 8 * q8_row_bytes + 16 : q8_row_bytes;
+    const size_t out_element_bytes = batching ? 8 * output_bytes : output_bytes;
 #if defined(GGML_XDNA_RUNTIME_TRACE)
     uint64_t trace_submission_id = 0;
     const char * trace_kernel_name = ctx->kernel_name.c_str();
@@ -3345,13 +3358,13 @@ static bool ggml_backend_xdna_run_q4k_q8k_k2560_m9216(
 
             auto bo_q8 = std::make_unique<xrt::bo>(
                 device,
-                q8_row_bytes,
+                q8_element_bytes,
                 XRT_BO_FLAGS_HOST_ONLY,
                 kernel.group_id(4));
 
             auto bo_out = std::make_unique<xrt::bo>(
                 device,
-                output_bytes,
+                out_element_bytes,
                 XRT_BO_FLAGS_HOST_ONLY,
                 kernel.group_id(5));
 
@@ -3451,10 +3464,20 @@ static bool ggml_backend_xdna_run_q4k_q8k_k2560_m9216(
         {
             GGML_XDNA_DIAG_ONLY(const auto t0 = std::chrono::steady_clock::now();)
             {
-                std::vector<uint8_t> q8_blocks(q8_row_bytes);
-                std::memset(q8_blocks.data(), 0, q8_row_bytes);
-                ggml_xdna::quantize_row_q8_g64(activations, q8_blocks.data(), elements);
-                std::memcpy(ctx->q4_m9216_buf_q8, q8_blocks.data(), q8_row_bytes);
+                std::vector<uint8_t> q8_blocks(q8_element_bytes);
+                std::memset(q8_blocks.data(), 0, q8_element_bytes);
+                for (int64_t c = 0; c < rhs; ++c) {
+                    ggml_xdna::quantize_row_q8_g64(
+                        activations + c * elements,
+                        q8_blocks.data() + static_cast<size_t>(c) * q8_row_bytes,
+                        elements);
+                }
+                if (batching) {
+                    // the count travels as data: the core loads it from this tail
+                    const uint32_t n = static_cast<uint32_t>(rhs);
+                    std::memcpy(q8_blocks.data() + 8 * q8_row_bytes, &n, sizeof(n));
+                }
+                std::memcpy(ctx->q4_m9216_buf_q8, q8_blocks.data(), q8_element_bytes);
             }
             GGML_XDNA_DIAG_ONLY(const auto t1 = std::chrono::steady_clock::now();)
             GGML_XDNA_DIAG_ONLY(ctx->timers.q8_quant_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();)
@@ -3565,7 +3588,27 @@ static bool ggml_backend_xdna_run_q4k_q8k_k2560_m9216(
         ctx->hot_out_sync_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_out_sync).count();
             }
             GGML_XDNA_DIAG_ONLY(++ctx->output_from_device;)
+            if (!batching) {
             std::memcpy(result, ctx->q4_m9216_buf_out, output_bytes);
+        } else {
+            // the kernel writes out[col*chunks*128 + chunk*128 + row*8 + token],
+            // one token's stride inside a row, while the node wants
+            // [token][col][chunk][row]. Copying the buffer straight across gives
+            // a plausible wrong answer, not a crash: the graph still generates
+            // text, just the wrong text.
+            const size_t chunks = (rows / 4) / 32;
+            const float * tiled = ctx->q4_m9216_buf_out;
+            for (int64_t token = 0; token < rhs; ++token) {
+                for (size_t col = 0; col < 4; ++col) {
+                    for (size_t chunk = 0; chunk < chunks; ++chunk) {
+                        for (size_t row = 0; row < 32; ++row) {
+                            result[static_cast<size_t>(token) * rows + col * (rows / 4) + chunk * 32 + row] =
+                                tiled[col * chunks * 256 + chunk * 256 + row * 8 + static_cast<size_t>(token)];
+                        }
+                    }
+                }
+            }
+        }
 #if defined(GGML_XDNA_RUNTIME_TRACE)
             if (trace_node != nullptr) ggml_backend_xdna_runtime_trace_event(*trace_node, trace_submission_id, trace_kernel_name, "m9216", -1, "RESULT_COPY_DONE", "ERT_CMD_STATE_COMPLETED");
 #endif
@@ -3705,7 +3748,7 @@ static bool ggml_backend_xdna_run_matrix_shape(
     // De-tile: only the n_tokens live slots are copied. The exit DMA rewrites the
     // whole buffer, so an unwritten slot holds zeros rather than a sentinel, and
     // copying all eight at n_tokens < 8 would hand ggml zero-filled tokens.
-    const int64_t chunks = static_cast<int64_t>(rows / 4) / 16;
+    const int64_t chunks = static_cast<int64_t>(rows / 4) / 32;
     const int64_t col_stride = chunks * 128;
     for (int64_t col = 0; col < 4; ++col) {
         for (int64_t chunk = 0; chunk < chunks; ++chunk) {

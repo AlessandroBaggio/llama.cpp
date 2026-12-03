@@ -45,14 +45,14 @@ inline const q4_profile_artifacts * q4_artifacts(q4_artifact_profile profile) {
     // a token loop, not the single-vector body a8_16 links.
     static constexpr q4_profile_artifacts a8_16_batch = {
         "a8_16_batch",
-        "47c83de0f65f9102333ce2de85d5254d9e5493fae001edf1e3c6334b7c0e62a0",
+        "090b3157781c00d797cc6635eb8952cc38ebca241afeee6a8f02100c8887d7b1",
         101470,
-        {"ff82236332708c8a0182cd4007913e60cdb4b5b87680891668ef5808e10e6f82",   // M=1024
-         "3ae787780fd84015cc7f38df516597ef4bce34a44779321b03234d22d52951ff",   // M=2560
-         "28a521d03a5d6f8dcad1854c5ff65a0c28b05401da353d22e62c7ebb8508e69a",   // M=4096
-         "d4c1dea23059053329d8ea93b7e5a567794d868c020f258b461498e8395b97cb",   // M=8192
-         "aa1b7e650665c6670bd936605ed0ce23a77d4eb142171eb441ed3d66d34407be",   // M=9216
-         "bcc6c853a2663676979bddd41365b78669b8115cd09ca6a94ca3aaa88502f60b"}   // Gate/Up M=9216
+        {"27225eb654e513550dd67a0485d1e6410191847dc4e24d4ba449f922c42bc1c4",   // M=1024
+         "adc8abff11f25ba586e9017ecee6846c1e6f962380589decc2a8bd64f610764b",   // M=2560
+         "5f4fc18825c4a1f6a6b12e5d25026b42de6fd963aaeb143716ec7f3a8d569496",   // M=4096
+         "b0e910fd03a1e4f4b4519aa4c5f2e2a0c8217f626790b07e19f1877549281e75",   // M=8192
+         "45615b1c0f75ac60fbecb9f9ce48286aad8ddacfc00207f1fac3b3b2b0899ce7",   // M=9216
+         "0da435504743aafc07ef132e99e2ea69acbc1995200396039a258ef51eb0fe54"}   // Gate/Up M=9216
     };
     return profile == q4_artifact_profile::a8_16_batch ? &a8_16_batch : &a8_16;
 }
