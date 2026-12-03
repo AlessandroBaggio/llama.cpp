@@ -14,7 +14,7 @@ namespace ggml_xdna {
 // Only the A8-16 kernel family exists: one xclbin, five sequences, and the FFN
 // gate/up pair fused into a single submission. The canonical, prefetch_r2 and
 // prefetch_r2_gate_up artifact sets were removed with the kernels they named.
-enum class q4_artifact_profile { a8_16 };
+enum class q4_artifact_profile { a8_16, a8_16_batch };
 
 struct q4_profile_artifacts {
     const char * name;
@@ -23,7 +23,7 @@ struct q4_profile_artifacts {
     const char * instruction_sha256[6]; // M=1024, M=2560, M=4096, M=8192, M=9216, Gate/Up M=9216
 };
 
-inline const q4_profile_artifacts * q4_artifacts(q4_artifact_profile /*profile*/) {
+inline const q4_profile_artifacts * q4_artifacts(q4_artifact_profile profile) {
     // a8_16_g64_m9216.xclbin, 115294 B, built with six sequences.
     // The core ELFs are unchanged from the five-sequence build -- all five of its
     // instruction files come out byte-identical -- so the only new artifact is
@@ -39,13 +39,32 @@ inline const q4_profile_artifacts * q4_artifacts(q4_artifact_profile /*profile*/
          "beee62a01032b96145b7c1629cb69984a22744872935eb8ca2eb46303b0e1bbb",   // M=9216, 189876 B
          "69b5dcaddc3f244fd5c5eb0e5b87c46dd9d4682718e41587f2b72eca3d770356"}   // Gate/Up M=9216
     };
-    return &a8_16;
+    // a8_16_g64_batch.xclbin, 101470 B: one element carries up to eight
+    // activations and the token count in a 16-byte tail, so a single XCLBIN
+    // serves B = 1..8. The instruction files are new for every M -- the body is
+    // a token loop, not the single-vector body a8_16 links.
+    static constexpr q4_profile_artifacts a8_16_batch = {
+        "a8_16_batch",
+        "47c83de0f65f9102333ce2de85d5254d9e5493fae001edf1e3c6334b7c0e62a0",
+        101470,
+        {"ff82236332708c8a0182cd4007913e60cdb4b5b87680891668ef5808e10e6f82",   // M=1024
+         "3ae787780fd84015cc7f38df516597ef4bce34a44779321b03234d22d52951ff",   // M=2560
+         "28a521d03a5d6f8dcad1854c5ff65a0c28b05401da353d22e62c7ebb8508e69a",   // M=4096
+         "d4c1dea23059053329d8ea93b7e5a567794d868c020f258b461498e8395b97cb",   // M=8192
+         "aa1b7e650665c6670bd936605ed0ce23a77d4eb142171eb441ed3d66d34407be",   // M=9216
+         "bcc6c853a2663676979bddd41365b78669b8115cd09ca6a94ca3aaa88502f60b"}   // Gate/Up M=9216
+    };
+    return profile == q4_artifact_profile::a8_16_batch ? &a8_16_batch : &a8_16;
 }
 
 inline bool parse_q4_artifact_profile(const char * value, q4_artifact_profile * result) {
     if (result == nullptr) return false;
     if (value == nullptr || value[0] == '\0' || std::strcmp(value, "a8_16") == 0) {
         *result = q4_artifact_profile::a8_16;
+        return true;
+    }
+    if (std::strcmp(value, "a8_16_batch") == 0) {
+        *result = q4_artifact_profile::a8_16_batch;
         return true;
     }
     return false;

@@ -1722,7 +1722,7 @@ static bool ggml_backend_xdna_run_batched_shape(
 static bool ggml_backend_xdna_run_matrix_shape(
         ggml_backend_xdna_backend_context * bctx, ggml_backend_xdna_batched_state & state,
         const void * q4_native_rows, size_t q4_native_bytes, const float * activations,
-        int64_t k, float * result, size_t dst_bytes);
+        int64_t k, int64_t n_tokens, float * result, size_t dst_bytes);
 static bool ggml_backend_xdna_run_q4k_q8k_k2560_m9216(
         ggml_backend_t backend,
         const void * q4_rows,
@@ -1785,10 +1785,11 @@ static std::map<std::string, ggml_backend_xdna_shape_stat> & ggml_backend_xdna_s
     static auto * s = new std::map<std::string, ggml_backend_xdna_shape_stat>();
     return *s;
 }
-static void ggml_backend_xdna_stats_record(enum ggml_type type, int64_t k, int64_t m, bool ran) {
-    char key[96];
-    std::snprintf(key, sizeof(key), "type=%d K=%lld M=%lld", static_cast<int>(type),
-                  static_cast<long long>(k), static_cast<long long>(m));
+static void ggml_backend_xdna_stats_record(enum ggml_type type, int64_t k, int64_t m, int64_t n, bool ran) {
+    char key[120];
+    std::snprintf(key, sizeof(key), "type=%d K=%lld M=%lld n=%lld", static_cast<int>(type),
+                  static_cast<long long>(k), static_cast<long long>(m),
+                  static_cast<long long>(n));
     std::lock_guard<std::mutex> lock(ggml_backend_xdna_stats_mutex());
     auto & st = ggml_backend_xdna_stats()[key];
     if (ran) { ++st.ran; } else { ++st.refused; }
@@ -1944,37 +1945,11 @@ static enum ggml_status ggml_backend_xdna_graph_compute_single_node(
         // Prefill: N activation columns against the same weights. The kernel is a
         // single-vector kernel, so each column is one dispatch of the already validated N=1
         // path. Opt-in because it may well be slower than one batched CPU fallback.
-        if (src1->ne[1] > 1 && std::getenv("GGML_XDNA_NPU_PREFILL") != nullptr &&
-            node->ne[1] == src1->ne[1] && node->type == GGML_TYPE_F32 &&
-            src1->nb[1] == k * sizeof(float) && node->nb[1] == m * sizeof(float)) {
-            int64_t col_failed = -1;
-            for (int64_t col = 0; col < src1->ne[1]; ++col) {
-                ggml_tensor s1 = *src1;
-                s1.ne[1] = 1;
-                s1.data = static_cast<uint8_t *>(src1->data) + col * src1->nb[1];
-                ggml_tensor out = *node;
-                out.ne[1] = 1;
-                out.data = static_cast<uint8_t *>(node->data) + col * node->nb[1];
-                out.src[0] = const_cast<ggml_tensor *>(src0);
-                out.src[1] = &s1;
-                if (ggml_backend_xdna_graph_compute_single_node(backend, &out) != GGML_STATUS_SUCCESS) {
-                    col_failed = col;
-                    break;
-                }
-                if (col == src1->ne[1] - 1) {
-                    ggml_backend_xdna_spotcheck_q4k(
-                        static_cast<ggml_backend_xdna_backend_context *>(backend->context),
-                        src0, &s1, &out, m, k, true);
-                }
-            }
-            if (col_failed >= 0) {
-                std::fprintf(stderr, "ggml_xdna: NPU prefill failed at column %lld of %lld\n",
-                             static_cast<long long>(col_failed),
-                             static_cast<long long>(src1->ne[1]));
-                return GGML_STATUS_FAILED;
-            }
-            return GGML_STATUS_SUCCESS;
-        }
+        // Batched prefill replaces the per-column loop. supports_op claims
+        // rhs->ne[1] > 1 only when GGML_XDNA_NPU_PREFILL is set, and the dispatch
+        // below walks the batch in slices of eight, so nothing may consume the
+        // node here first. Kept as a comment rather than deleted code: the loop
+        // is what produced one dispatch per token, and its removal is the change.
 
         if (src0->ne[0] != k ||
             m <= 0 ||
@@ -2027,8 +2002,11 @@ static enum ggml_status ggml_backend_xdna_graph_compute_single_node(
         const size_t expected_q4_bytes =
             rows * q4_native_row_bytes;
 
+        // The batched dispatch takes up to eight tokens per launch, so the live
+        // destination is rows x min(ne[1], 8) floats; the caller slices.
+        const int64_t batch_tokens = src1->ne[1] < 8 ? src1->ne[1] : 8;
         const size_t expected_dst_bytes =
-            rows * sizeof(float);
+            rows * static_cast<size_t>(batch_tokens) * sizeof(float);
 
         const size_t actual_q4_bytes =
             ggml_nbytes(src0);
@@ -2105,7 +2083,21 @@ static enum ggml_status ggml_backend_xdna_graph_compute_single_node(
                          : m == 2560 ? ctx->q4_m2560
                          : m == 4096 ? ctx->q4_m4096
                          : ctx->q4_m8192;
-            if (!ggml_backend_xdna_run_matrix_shape(ctx, state, q4_rows, expected_q4_bytes, activations, k, result, expected_dst_bytes)) return GGML_STATUS_FAILED;
+            // ne[1] may exceed the eight slots one element carries, so the batch is
+            // walked in slices. Each dispatch restarts at token 0 of its own output
+            // buffer, which is why the de-tile index is local and only the
+            // activation and destination pointers advance.
+            const int64_t total_tokens = src1->ne[1];
+            for (int64_t tok_off = 0; tok_off < total_tokens; tok_off += 8) {
+                const int64_t chunk_b = total_tokens - tok_off < 8 ? total_tokens - tok_off : 8;
+                const float * act_off = activations + static_cast<size_t>(tok_off) * static_cast<size_t>(k);
+                float * dst_off = result + static_cast<size_t>(tok_off) * rows;
+                if (!ggml_backend_xdna_run_matrix_shape(ctx, state, q4_rows, expected_q4_bytes,
+                        act_off, k, chunk_b, dst_off,
+                        rows * static_cast<size_t>(chunk_b) * sizeof(float))) {
+                    return GGML_STATUS_FAILED;
+                }
+            }
             ggml_backend_xdna_spotcheck_q4k(ctx, src0, src1, node, m, k);
             GGML_XDNA_DIAG_ONLY(if (m == 1024) ++ctx->batched_m1024; else if (m == 4096) ++ctx->batched_m4096; else ++ctx->batched_m8192;)
             return GGML_STATUS_SUCCESS;
@@ -2465,7 +2457,7 @@ static enum ggml_status ggml_backend_xdna_graph_compute(
         if (node->op == GGML_OP_MUL_MAT && node->src[0] != nullptr && node->src[1] != nullptr) {
             const bool ran = status == GGML_STATUS_SUCCESS;
             ggml_backend_xdna_stats_record(node->src[0]->type, node->src[0]->ne[0],
-                                           node->src[0]->ne[1], ran);
+                                           node->src[0]->ne[1], node->src[1]->ne[1], ran);
             // One probe per (shape, ran/refused): what differs, and whether the output is real.
             if (node->src[0]->type == GGML_TYPE_Q4_K && node->src[0]->ne[0] == 2560 &&
                 node->src[0]->ne[1] == 9216) {
@@ -3580,10 +3572,12 @@ static bool ggml_backend_xdna_run_matrix_shape(
         size_t q4_native_bytes,
         const float * activations,
         int64_t k,
+        int64_t n_tokens,
         float * result,
         size_t dst_bytes) {
     constexpr size_t block_count = 10;
     constexpr size_t q4_transport_row_bytes = block_count * 152;
+    constexpr size_t b_max = 8;
 
     if (bctx == nullptr || bctx->device_context == nullptr ||
         bctx->device_context->xrt_device == nullptr || state.kernel == nullptr ||
@@ -3593,12 +3587,18 @@ static bool ggml_backend_xdna_run_matrix_shape(
 
     const size_t rows = state.rows;
     const size_t q4_transport_bytes = rows * q4_transport_row_bytes;
-    const size_t q8_row_bytes = block_count * ggml_xdna::q8_g64_block_bytes;
-    const size_t output_bytes = rows * sizeof(float);
+    // One element carries b_max activations and the count in a 16-byte tail, at a
+    // fixed offset: the kernel reads it there whatever n_tokens is, so the BO
+    // geometry does not depend on the batch and never needs re-initialising.
+    const size_t token_bytes = block_count * ggml_xdna::q8_g64_block_bytes;   // 3040
+    const size_t tail_off    = b_max * token_bytes;                          // 24320
+    const size_t q8_row_bytes   = tail_off + sizeof(int32_t);                // 24336
+    const size_t out_bo_bytes     = rows * b_max * sizeof(float);   // the BO, not the dst
 
-    if (rows == 0 || static_cast<size_t>(k) != block_count * QK_K ||
+    if (rows == 0 || n_tokens < 1 || n_tokens > static_cast<int64_t>(b_max) ||
+        static_cast<size_t>(k) != block_count * QK_K ||
         q4_native_bytes != rows * block_count * sizeof(block_q4_K) ||
-        dst_bytes != output_bytes) {
+        dst_bytes != rows * static_cast<size_t>(n_tokens) * sizeof(float)) {
         return false;
     }
 
@@ -3606,12 +3606,16 @@ static bool ggml_backend_xdna_run_matrix_shape(
     xrt::kernel & kernel = *state.kernel;
     const uint32_t instruction_count = static_cast<uint32_t>(state.instructions.size());
     const size_t instruction_bytes = static_cast<size_t>(instruction_count) * sizeof(uint32_t);
-
+    // xrt::bo throws, and an exception escaping this function terminates the
+    // process with 0xC0000409 rather than surfacing as a backend error. The BOs
+    // here are larger than the single-vector path's (rows*8*4 and 24336), so a
+    // driver refusal is a realistic outcome, not a hypothetical one.
+    try {
     if (!state.bos_initialized) {
         auto bo_instr = std::make_unique<xrt::bo>(device, instruction_bytes, XCL_BO_FLAGS_CACHEABLE, kernel.group_id(1));
         auto bo_q4    = std::make_unique<xrt::bo>(device, q4_transport_bytes, XRT_BO_FLAGS_HOST_ONLY, kernel.group_id(3));
         auto bo_q8    = std::make_unique<xrt::bo>(device, q8_row_bytes, XRT_BO_FLAGS_HOST_ONLY, kernel.group_id(4));
-        auto bo_out   = std::make_unique<xrt::bo>(device, output_bytes, XRT_BO_FLAGS_HOST_ONLY, kernel.group_id(5));
+        auto bo_out   = std::make_unique<xrt::bo>(device, out_bo_bytes, XRT_BO_FLAGS_HOST_ONLY, kernel.group_id(5));
 
         state.buf_instr = bo_instr->map<void *>();
         state.buf_q4    = bo_q4->map<void *>();
@@ -3639,7 +3643,14 @@ static bool ggml_backend_xdna_run_matrix_shape(
     ggml_backend_xdna_sync_host_written_bo(*state.bo_q4, "matrix Q4 transport");
 
     std::memset(state.buf_q8, 0, q8_row_bytes);
-    ggml_xdna::quantize_row_q8_g64(activations, static_cast<uint8_t *>(state.buf_q8), k);
+    for (int64_t t = 0; t < n_tokens; ++t) {
+        ggml_xdna::quantize_row_q8_g64(
+            activations + static_cast<size_t>(t) * static_cast<size_t>(k),
+            static_cast<uint8_t *>(state.buf_q8) + static_cast<size_t>(t) * token_bytes,
+            k);
+    }
+    const int32_t live = static_cast<int32_t>(n_tokens);
+    std::memcpy(static_cast<uint8_t *>(state.buf_q8) + tail_off, &live, sizeof(live));
     ggml_backend_xdna_sync_host_written_bo(*state.bo_q8, "matrix Q8 activation");
 
     constexpr unsigned int opcode = 3;
@@ -3647,8 +3658,32 @@ static bool ggml_backend_xdna_run_matrix_shape(
                       *state.bo_q4, *state.bo_q8, *state.bo_out);
     run.wait();
     state.bo_out->sync(XCL_BO_SYNC_BO_FROM_DEVICE);
-    std::memcpy(result, state.buf_out, output_bytes);
+    // De-tile: only the n_tokens live slots are copied. The exit DMA rewrites the
+    // whole buffer, so an unwritten slot holds zeros rather than a sentinel, and
+    // copying all eight at n_tokens < 8 would hand ggml zero-filled tokens.
+    const int64_t chunks = static_cast<int64_t>(rows / 4) / 16;
+    const int64_t col_stride = chunks * 128;
+    for (int64_t col = 0; col < 4; ++col) {
+        for (int64_t chunk = 0; chunk < chunks; ++chunk) {
+            for (int64_t row = 0; row < 16; ++row) {
+                const size_t dst_row = static_cast<size_t>(col) * static_cast<size_t>(rows / 4) +
+                                       static_cast<size_t>(chunk) * 16 + static_cast<size_t>(row);
+                const size_t src_base = static_cast<size_t>(col) * static_cast<size_t>(col_stride) +
+                                        static_cast<size_t>(chunk) * 128 +
+                                        static_cast<size_t>(row) * b_max;
+                for (int64_t t = 0; t < n_tokens; ++t) {
+                    result[dst_row + static_cast<size_t>(t) * rows] =
+                        state.buf_out[src_base + static_cast<size_t>(t)];
+                }
+            }
+        }
+    }
     return true;
+    } catch (const std::exception & e) {
+        std::fprintf(stderr, "ggml_xdna: M=%zu batched dispatch failed: %s\n", rows, e.what());
+        state.bos_initialized = false;
+        return false;
+    }
 }
 static bool ggml_backend_xdna_run_q4k_q8k_k2560(
         ggml_backend_t backend,
@@ -4672,26 +4707,60 @@ static void * ggml_backend_xdna_bo_base(ggml_backend_buffer_t buffer) {
 static size_t ggml_backend_xdna_bo_offset(const ggml_backend_xdna_bo_context * ctx, const void * data) {
     return static_cast<const uint8_t *>(data) - static_cast<const uint8_t *>(ctx->mapped);
 }
+// The offset is derived from the tensor's data pointer, and the sync is an XRT call
+// that throws on an unaligned or out-of-range range. Neither was checked: an offset
+// outside the BO wrote past the mapping, and a throwing sync escaped into ggml's C
+// frames and terminated the process with 0xC0000409. Both are reported here instead.
+static bool ggml_backend_xdna_bo_range_ok(const ggml_backend_xdna_bo_context * ctx,
+                                          size_t off, size_t size, const char * where) {
+    if (ctx == nullptr || ctx->mapped == nullptr) return false;
+    if (off > ctx->size || size > ctx->size - off) {
+        static std::atomic<bool> warned{false};
+        if (!warned.exchange(true)) {
+            std::fprintf(stderr,
+                "ggml_xdna: %s out of range off=%zu size=%zu bo=%zu -- skipped\n",
+                where, off, size, ctx->size);
+        }
+        return false;
+    }
+    return true;
+}
+
+static void ggml_backend_xdna_bo_sync(xrt::bo * bo, xclBOSyncDirection dir, size_t size, size_t off) {
+    if (bo == nullptr) return;
+    try {
+        bo->sync(dir, size, off);
+    } catch (const std::exception & e) {
+        static std::atomic<bool> warned{false};
+        if (!warned.exchange(true)) {
+            std::fprintf(stderr, "ggml_xdna: BO sync failed size=%zu off=%zu: %s\n", size, off, e.what());
+        }
+    }
+}
+
 static void ggml_backend_xdna_bo_set(ggml_backend_buffer_t buffer, ggml_tensor * tensor,
                                      const void * data, size_t offset, size_t size) {
     auto * ctx = static_cast<ggml_backend_xdna_bo_context *>(buffer->context);
     const size_t off = ggml_backend_xdna_bo_offset(ctx, tensor->data) + offset;
+    if (!ggml_backend_xdna_bo_range_ok(ctx, off, size, "set")) return;
     std::memcpy(static_cast<uint8_t *>(ctx->mapped) + off, data, size);
-    ctx->bo->sync(XCL_BO_SYNC_BO_TO_DEVICE, size, off);
+    ggml_backend_xdna_bo_sync(ctx->bo.get(), XCL_BO_SYNC_BO_TO_DEVICE, size, off);
 }
 static void ggml_backend_xdna_bo_get(ggml_backend_buffer_t buffer, const ggml_tensor * tensor,
                                      void * data, size_t offset, size_t size) {
     auto * ctx = static_cast<ggml_backend_xdna_bo_context *>(buffer->context);
     const size_t off = ggml_backend_xdna_bo_offset(ctx, tensor->data) + offset;
-    ctx->bo->sync(XCL_BO_SYNC_BO_FROM_DEVICE, size, off);
+    if (!ggml_backend_xdna_bo_range_ok(ctx, off, size, "get")) return;
+    ggml_backend_xdna_bo_sync(ctx->bo.get(), XCL_BO_SYNC_BO_FROM_DEVICE, size, off);
     std::memcpy(data, static_cast<const uint8_t *>(ctx->mapped) + off, size);
 }
 static void ggml_backend_xdna_bo_memset(ggml_backend_buffer_t buffer, ggml_tensor * tensor,
                                         uint8_t value, size_t offset, size_t size) {
     auto * ctx = static_cast<ggml_backend_xdna_bo_context *>(buffer->context);
     const size_t off = ggml_backend_xdna_bo_offset(ctx, tensor->data) + offset;
+    if (!ggml_backend_xdna_bo_range_ok(ctx, off, size, "memset")) return;
     std::memset(static_cast<uint8_t *>(ctx->mapped) + off, value, size);
-    ctx->bo->sync(XCL_BO_SYNC_BO_TO_DEVICE, size, off);
+    ggml_backend_xdna_bo_sync(ctx->bo.get(), XCL_BO_SYNC_BO_TO_DEVICE, size, off);
 }
 static void ggml_backend_xdna_bo_clear(ggml_backend_buffer_t buffer, uint8_t value) {
     auto * ctx = static_cast<ggml_backend_xdna_bo_context *>(buffer->context);
