@@ -1980,9 +1980,9 @@ static enum ggml_status ggml_backend_xdna_graph_compute_single_node(
         // path was validated with.
         auto * const bctx = static_cast<ggml_backend_xdna_backend_context *>(backend->context);
         const bool batch_profile =
-            (bctx != nullptr && bctx->q4_artifact_profile == ggml_xdna::q4_artifact_profile::a8_16_batch) ||
+            (bctx != nullptr && ggml_xdna::q4_is_batched(bctx->q4_artifact_profile)) ||
             (bctx != nullptr && bctx->device_context != nullptr &&
-             bctx->device_context->active_q4_artifact_profile == ggml_xdna::q4_artifact_profile::a8_16_batch);
+             ggml_xdna::q4_is_batched(bctx->device_context->active_q4_artifact_profile));
         if (src0->ne[0] != k ||
             m <= 0 ||
             src0->ne[2] != 1 ||
@@ -2392,7 +2392,7 @@ static enum ggml_status ggml_backend_xdna_graph_compute(
         const char * fusion_env = std::getenv("GGML_XDNA_GATE_UP_FUSION");
         if (fusion_env != nullptr && std::strcmp(fusion_env, "1") == 0 && i + 1 < n_nodes) {
             struct ggml_tensor * mate = ggml_graph_node(cgraph, i + 1);
-            const int64_t max_tokens = ctx->q4_artifact_profile == ggml_xdna::q4_artifact_profile::a8_16_batch ? 8 : 1;
+            const int64_t max_tokens = ggml_xdna::q4_is_batched(ctx->q4_artifact_profile) ? 8 : 1;
             if (ctx->q4_m9216_available && ggml_backend_xdna_gate_up_nodes_eligible(node, mate, max_tokens)) {
                 const int fused = ggml_backend_xdna_run_gate_up_pair(
                     static_cast<ggml_backend_xdna_backend_context *>(backend->context), node, mate);
@@ -2890,7 +2890,7 @@ static int ggml_backend_xdna_run_gate_up_pair(
     constexpr size_t q4_one = rows * 10 * 152, q4_both = 2 * q4_one;
     constexpr size_t q8_token_bytes = 10 * ggml_xdna::q8_g64_block_bytes;
     constexpr size_t q8_tail_offset = 8 * q8_token_bytes;
-    const bool batching = ctx != nullptr && ctx->q4_artifact_profile == ggml_xdna::q4_artifact_profile::a8_16_batch;
+    const bool batching = ctx != nullptr && ggml_xdna::q4_is_batched(ctx->q4_artifact_profile);
     const size_t q8_bytes = batching ? q8_tail_offset + 16 : 10 * sizeof(block_q8_K);
     const size_t out_one_bytes = rows * sizeof(float) * (batching ? 8 : 1);
     const size_t inst_bytes = batching ? 189876 : 378228;
@@ -3098,7 +3098,7 @@ static bool ggml_backend_xdna_run_batched_shape(
         {
             const size_t shape_index = static_cast<size_t>(ggml_backend_xdna_q4_shape_from_rows(state.rows));
             GGML_XDNA_DIAG_ONLY(auto & timing = ctx->shape_timing[shape_index];)
-            const auto submit_begin = std::chrono::steady_clock::now();
+            GGML_XDNA_DIAG_ONLY(const auto submit_begin = std::chrono::steady_clock::now();)
 #if defined(GGML_XDNA_RUNTIME_TRACE)
             trace_submission_id = trace_node == nullptr
                 ? 0 : ggml_backend_xdna_runtime_trace_next_submission_id();
@@ -3126,9 +3126,8 @@ static bool ggml_backend_xdna_run_batched_shape(
 #else
             auto run = (*state.kernel)(3u, *state.bo_instr, instruction_count, *state.bo_q4, *state.bo_q8, *state.bo_out);
 #endif
-            const auto submit_end = std::chrono::steady_clock::now();
-            GGML_XDNA_DIAG_ONLY((void) 0;)
-            ctx->hot_submit_construct_ms += std::chrono::duration<double, std::milli>(submit_end - submit_begin).count();
+            GGML_XDNA_DIAG_ONLY(const auto submit_end = std::chrono::steady_clock::now();)
+            GGML_XDNA_DIAG_ONLY(ctx->hot_submit_construct_ms += std::chrono::duration<double, std::milli>(submit_end - submit_begin).count(); )
             GGML_XDNA_DIAG_ONLY(const auto wait_begin = std::chrono::steady_clock::now();)
             GGML_XDNA_DIAG_ONLY(++ctx->xrt_runs; ++ctx->run_waits;)
 #if defined(GGML_XDNA_RUNTIME_TRACE)
@@ -3158,9 +3157,9 @@ static bool ggml_backend_xdna_run_batched_shape(
 #if defined(GGML_XDNA_RUNTIME_TRACE)
             if (trace_node != nullptr) {
                 try {
-        const auto t_out_sync = std::chrono::steady_clock::now();
+        GGML_XDNA_DIAG_ONLY(const auto t_out_sync = std::chrono::steady_clock::now();)
                     state.bo_out->sync(XCL_BO_SYNC_BO_FROM_DEVICE);
-        ctx->hot_out_sync_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_out_sync).count();
+        GGML_XDNA_DIAG_ONLY(ctx->hot_out_sync_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_out_sync).count();)
                 } catch (const std::exception & e) {
                     ggml_backend_xdna_runtime_trace_event(*trace_node, trace_submission_id, trace_kernel_name, "batched", -1, "OUTPUT_SYNC_EXCEPTION", "ERT_CMD_STATE_COMPLETED", e.what());
                     throw;
@@ -3171,9 +3170,9 @@ static bool ggml_backend_xdna_run_batched_shape(
                 ggml_backend_xdna_runtime_trace_event(*trace_node, trace_submission_id, trace_kernel_name, "batched", -1, "OUTPUT_SYNC_RETURNED", "ERT_CMD_STATE_COMPLETED");
             } else
 #endif
-        const auto t_out_sync = std::chrono::steady_clock::now();
+        GGML_XDNA_DIAG_ONLY(const auto t_out_sync = std::chrono::steady_clock::now();)
             state.bo_out->sync(XCL_BO_SYNC_BO_FROM_DEVICE);
-        ctx->hot_out_sync_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_out_sync).count();
+        GGML_XDNA_DIAG_ONLY(ctx->hot_out_sync_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_out_sync).count();)
             GGML_XDNA_DIAG_ONLY(++ctx->output_from_device;)
             std::memcpy(result, state.buf_out, result_bytes);
 #if defined(GGML_XDNA_RUNTIME_TRACE)
@@ -3352,8 +3351,7 @@ static bool ggml_backend_xdna_run_q4k_q8k_k2560_m9216(
     // collapses both to what they were
     const bool batching =
         ctx->device_context != nullptr &&
-        ctx->device_context->active_q4_artifact_profile ==
-            ggml_xdna::q4_artifact_profile::a8_16_batch;
+        ggml_xdna::q4_is_batched(ctx->device_context->active_q4_artifact_profile);
     const size_t q8_element_bytes = batching ? 8 * q8_row_bytes + 16 : q8_row_bytes;
     const size_t out_element_bytes = batching ? 8 * output_bytes : output_bytes;
 #if defined(GGML_XDNA_RUNTIME_TRACE)
@@ -3539,7 +3537,7 @@ static bool ggml_backend_xdna_run_q4k_q8k_k2560_m9216(
         constexpr unsigned int opcode = 3;
         {
             GGML_XDNA_DIAG_ONLY(auto & timing = ctx->shape_timing[static_cast<size_t>(ggml_backend_xdna_q4_shape::m9216)];)
-            const auto submit_begin = std::chrono::steady_clock::now();
+            GGML_XDNA_DIAG_ONLY(const auto submit_begin = std::chrono::steady_clock::now();)
 #if defined(GGML_XDNA_RUNTIME_TRACE)
             trace_submission_id = trace_node == nullptr
                 ? 0 : ggml_backend_xdna_runtime_trace_next_submission_id();
@@ -3572,11 +3570,10 @@ static bool ggml_backend_xdna_run_q4k_q8k_k2560_m9216(
 #if defined(GGML_XDNA_RUNTIME_TRACE)
             if (trace_node != nullptr) ggml_backend_xdna_runtime_trace_event(*trace_node, trace_submission_id, trace_kernel_name, "m9216", -1, "KERNEL_CALL_RETURNED");
 #endif
-            const auto submit_end = std::chrono::steady_clock::now();
+            GGML_XDNA_DIAG_ONLY(const auto submit_end = std::chrono::steady_clock::now();)
             GGML_XDNA_DIAG_ONLY(++ctx->run_constructed;)
             GGML_XDNA_DIAG_ONLY(++ctx->run_live;)
-            GGML_XDNA_DIAG_ONLY((void) 0;)
-            ctx->hot_submit_construct_ms += std::chrono::duration<double, std::milli>(submit_end - submit_begin).count();
+            GGML_XDNA_DIAG_ONLY(ctx->hot_submit_construct_ms += std::chrono::duration<double, std::milli>(submit_end - submit_begin).count(); )
             GGML_XDNA_DIAG_ONLY(const auto wait_begin = std::chrono::steady_clock::now();)
 #if defined(GGML_XDNA_RUNTIME_TRACE)
             const ert_cmd_state completion_state = ggml_backend_xdna_runtime_trace_wait(
@@ -3607,9 +3604,9 @@ static bool ggml_backend_xdna_run_q4k_q8k_k2560_m9216(
 #if defined(GGML_XDNA_RUNTIME_TRACE)
                 if (trace_node != nullptr) {
                     try {
-        const auto t_out_sync = std::chrono::steady_clock::now();
+        GGML_XDNA_DIAG_ONLY(const auto t_out_sync = std::chrono::steady_clock::now();)
                         bo_out.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
-        ctx->hot_out_sync_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_out_sync).count();
+        GGML_XDNA_DIAG_ONLY(ctx->hot_out_sync_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_out_sync).count();)
                     } catch (const std::exception & e) {
                         ggml_backend_xdna_runtime_trace_event(*trace_node, trace_submission_id, trace_kernel_name, "m9216", -1, "OUTPUT_SYNC_EXCEPTION", "ERT_CMD_STATE_COMPLETED", e.what());
                         throw;
@@ -3620,9 +3617,9 @@ static bool ggml_backend_xdna_run_q4k_q8k_k2560_m9216(
                     ggml_backend_xdna_runtime_trace_event(*trace_node, trace_submission_id, trace_kernel_name, "m9216", -1, "OUTPUT_SYNC_RETURNED", "ERT_CMD_STATE_COMPLETED");
                 } else
 #endif
-        const auto t_out_sync = std::chrono::steady_clock::now();
+        GGML_XDNA_DIAG_ONLY(const auto t_out_sync = std::chrono::steady_clock::now();)
                 bo_out.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
-        ctx->hot_out_sync_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_out_sync).count();
+        GGML_XDNA_DIAG_ONLY(ctx->hot_out_sync_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_out_sync).count();)
             }
             GGML_XDNA_DIAG_ONLY(++ctx->output_from_device;)
             if (!batching) {
@@ -4610,7 +4607,7 @@ static ggml_backend_t ggml_backend_xdna_device_init(
         ggml_xdna::q4_artifact_profile::a8_16;
     const char * q4_profile_env = std::getenv("GGML_XDNA_Q4_PROFILE");
     if (!ggml_xdna::parse_q4_artifact_profile(q4_profile_env, &requested_q4_profile)) {
-        std::fprintf(stderr, "ggml_xdna: invalid GGML_XDNA_Q4_PROFILE='%s' (expected canonical, prefetch_r2, or prefetch_r2_gate_up)\n",
+        std::fprintf(stderr, "ggml_xdna: invalid GGML_XDNA_Q4_PROFILE='%s' (expected a8_16, a8_16_batch, or a8_16_batch_cache)\n",
             q4_profile_env != nullptr ? q4_profile_env : "<unset>");
         return nullptr;
     }
@@ -5170,7 +5167,7 @@ static bool ggml_backend_xdna_device_supports_op(
             // multi-column RHS is the normal case there, not a shape error. Every
             // other profile still requires one column and keeps R06.
             const bool batched_rhs_ok =
-                device_ctx->active_q4_artifact_profile == ggml_xdna::q4_artifact_profile::a8_16_batch &&
+                ggml_xdna::q4_is_batched(device_ctx->active_q4_artifact_profile) &&
                 src1->ne[1] >= 1 && src1->ne[1] <= 8;
             const char * reason = nullptr;
             if (src0->type != GGML_TYPE_Q4_K) {
@@ -5183,9 +5180,9 @@ static bool ggml_backend_xdna_device_supports_op(
                 reason = "R05_K_NOT_2560";
             } else if (src1->ne[1] != 1 && !batched_rhs_ok) {
                 reason = "R06_RHS_COLS_NOT_1";
-            } else if (m == 9216) {
+            } else if (m == 9216 && device_ctx->active_q4_artifact_profile != ggml_xdna::q4_artifact_profile::a8_16_batch_cache) {
                 reason = "R13_FFN_SUBGRAPH_REQUIRES_ATOMIC_SCHEDULER_OWNERSHIP";
-    } else if (!artifact_available || !ggml_xdna_ffn::scheduler_allows_q4_matvec(m)) {
+            } else if (!artifact_available || (m != 9216 && !ggml_xdna_ffn::scheduler_allows_q4_matvec(m))) {
                 reason = "R07_M_NOT_WHITELISTED";
             } else if (src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[0] != k || src1->ne[2] != 1 || src1->ne[3] != 1 || op->ne[0] != m || op->ne[1] != src1->ne[1] || op->ne[2] != 1 || op->ne[3] != 1) {
                 reason = "R12_OTHER_SHAPE";
@@ -5202,8 +5199,8 @@ static bool ggml_backend_xdna_device_supports_op(
             } else if (op->nb[0] != sizeof(float)) {
                 reason = "R11_DST_NOT_CONTIGUOUS";
             } else if (ggml_nbytes(src0) != static_cast<size_t>(m) * q4_native_row_bytes ||
-                       ggml_nbytes(src1) != f32_activation_bytes ||
-                       ggml_nbytes(op) != static_cast<size_t>(m) * sizeof(float)) {
+                       ggml_nbytes(src1) != f32_activation_bytes * static_cast<size_t>(src1->ne[1]) ||
+                       ggml_nbytes(op) != static_cast<size_t>(m) * static_cast<size_t>(src1->ne[1]) * sizeof(float)) {
                 reason = "R12_OTHER_SIZE";
             }
             if (reason != nullptr) {

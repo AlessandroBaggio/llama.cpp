@@ -14,7 +14,11 @@ namespace ggml_xdna {
 // Only the A8-16 kernel family exists: one xclbin, five sequences, and the FFN
 // gate/up pair fused into a single submission. The canonical, prefetch_r2 and
 // prefetch_r2_gate_up artifact sets were removed with the kernels they named.
-enum class q4_artifact_profile { a8_16, a8_16_batch };
+enum class q4_artifact_profile { a8_16, a8_16_batch, a8_16_batch_cache };
+
+inline bool q4_is_batched(q4_artifact_profile profile) {
+    return profile == q4_artifact_profile::a8_16_batch || profile == q4_artifact_profile::a8_16_batch_cache;
+}
 
 struct q4_profile_artifacts {
     const char * name;
@@ -54,6 +58,14 @@ inline const q4_profile_artifacts * q4_artifacts(q4_artifact_profile profile) {
          "45615b1c0f75ac60fbecb9f9ce48286aad8ddacfc00207f1fac3b3b2b0899ce7",   // M=9216
          "0da435504743aafc07ef132e99e2ea69acbc1995200396039a258ef51eb0fe54"}   // Gate/Up M=9216
     };
+    static constexpr q4_profile_artifacts a8_16_batch_cache = [] {
+        auto artifacts = a8_16_batch;
+        artifacts.name = "a8_16_batch_cache";
+        artifacts.xclbin_sha256 = "4fff5774e972e559b9f6ff1c851e84f43fba232ebf1aef35e7725328dca89afa";
+        artifacts.xclbin_bytes = 252766;
+        return artifacts;
+    }();
+    if (profile == q4_artifact_profile::a8_16_batch_cache) return &a8_16_batch_cache;
     return profile == q4_artifact_profile::a8_16_batch ? &a8_16_batch : &a8_16;
 }
 
@@ -65,6 +77,10 @@ inline bool parse_q4_artifact_profile(const char * value, q4_artifact_profile * 
     }
     if (std::strcmp(value, "a8_16_batch") == 0) {
         *result = q4_artifact_profile::a8_16_batch;
+        return true;
+    }
+    if (std::strcmp(value, "a8_16_batch_cache") == 0) {
+        *result = q4_artifact_profile::a8_16_batch_cache;
         return true;
     }
     return false;
