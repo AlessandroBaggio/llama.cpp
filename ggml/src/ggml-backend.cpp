@@ -14,6 +14,7 @@
 #include "ggml-impl.h"
 
 #include <assert.h>
+#include <chrono>
 #if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
 #include <chrono>
 #endif
@@ -2058,6 +2059,66 @@ struct ggml_xdna_split_timer {
     }
 };
 #endif
+// [GGML_OP_TIMER] per-op split of a split graph, env-gated by GGML_OP_TIMER.
+// Diagnostic only: it computes one node at a time, so it pays a dispatch per node.
+// The question it answers is the one the NPU campaign could not answer from the
+// outside — how much of a prefill is matmul — because that ratio, not the device,
+// bounds what an accelerator can add.
+static bool ggml_op_timer_on() {
+    static const bool on = getenv("GGML_OP_TIMER") != nullptr;
+    return on;
+}
+
+static double ggml_op_timer_ms[256];
+static int    ggml_op_timer_nodes[256];
+
+static enum ggml_status ggml_op_timer_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
+    enum ggml_status st = GGML_STATUS_SUCCESS;
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        // same body as ggml_graph_view, which ggml does not export
+        struct ggml_cgraph view = {
+            /*.size             =*/ 0,
+            /*.n_nodes          =*/ 1,
+            /*.n_leafs          =*/ 0,
+            /*.nodes            =*/ cgraph->nodes + i,
+            /*.grads            =*/ NULL,
+            /*.grad_accs        =*/ NULL,
+            /*.leafs            =*/ NULL,
+            /*.use_counts       =*/ cgraph->use_counts,
+            /*.visited_hash_set =*/ cgraph->visited_hash_set,
+            /*.order            =*/ cgraph->order,
+            /*.uid              =*/ 0,
+        };
+        const auto t0 = std::chrono::steady_clock::now();
+        st = ggml_backend_graph_compute(backend, &view);
+        const int op = (int) cgraph->nodes[i]->op;
+        if (op >= 0 && op < 256) {
+            ggml_op_timer_ms[op] += std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t0).count();
+            ggml_op_timer_nodes[op] += 1;
+        }
+        if (st != GGML_STATUS_SUCCESS) {
+            return st;
+        }
+    }
+
+    double total = 0.0;
+    for (int op = 0; op < 256; ++op) {
+        total += ggml_op_timer_ms[op];
+    }
+    std::fprintf(stderr, "GGML_OP_TIMER backend=%s total_ms=%.1f\n",
+                 ggml_backend_name(backend), total);
+    for (int op = 0; op < 256; ++op) {
+        if (ggml_op_timer_ms[op] > 0.0) {
+            std::fprintf(stderr, "  %-20s %9.1f ms  %5d nodes  %5.1f%%\n",
+                         ggml_op_name((enum ggml_op) op), ggml_op_timer_ms[op],
+                         ggml_op_timer_nodes[op],
+                         100.0 * ggml_op_timer_ms[op] / total);
+        }
+    }
+    return st;
+}
+
 static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
 #if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
     const bool execution_trace = std::getenv("GGML_XDNA_EXECUTION_TRACE") != nullptr;
@@ -2261,7 +2322,16 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
 #if defined(GGML_XDNA_RUNTIME_TRACE)
             enum ggml_status ec = ggml_backend_sched_trace_dispatch(sched, split_id, &split->graph, 0);
 #else
-            enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
+            // [GGML_OP_TIMER] per-op split of one split graph, env-gated. Diagnostic
+            // only: it computes the nodes one at a time, so it costs a dispatch per
+            // node. It answers the question the NPU campaign could not answer from
+            // outside — how much of a prefill is matmul — because that ratio, and
+            // not the device, bounds what an accelerator can add.
+            enum ggml_status ec = GGML_STATUS_SUCCESS;
+            if (ggml_op_timer_on()) {
+                ec = ggml_op_timer_compute(split_backend, &split->graph);
+            } else
+            ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
 #endif
             if (ec != GGML_STATUS_SUCCESS) {
                 return ec;
