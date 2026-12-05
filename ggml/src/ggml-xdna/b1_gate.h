@@ -139,7 +139,7 @@ static inline const char * ggml_xdna_b1_refusal(const ggml_tensor * op) {
         op->ne[2] != 1 || op->ne[3] != 1)       return "extra batch dimensions";
     if (op->ne[0] != w->ne[1])                  return "output rows != weight rows";
     if (b1_route_tag(w->ne[1], w->ne[0], op->ne[1]) == NULL)
-                                                return "shape or batch not in the table (N must be 512)";
+                                                return "shape or batch not in the table (N must be 64 or 512)";
     if (a->ne[1] != op->ne[1])                  return "activation N != output N";
     return NULL;
 }
@@ -185,3 +185,4 @@ static inline ggml_xdna_b1_census ggml_xdna_b1_census_nodes(
 }
 
 #endif // B1_GATE_H
+

@@ -31,8 +31,11 @@ static const struct b1_shape b1_shapes[] = {
 
 #define B1_SHAPE_COUNT 4
 
-// N is compiled into every instruction stream: no other batch may take this route.
+// N is compiled into every instruction stream: only the batches we have artifacts for.
+// 512 for the prefill set; 64 is the smallest the tile geometry can express (n = 16 x 4 columns,
+// and n must be a multiple of 4*t for a bf16 mmul). Anything else falls through to the CPU.
 #define B1_N 512
+#define B1_N_MIN 64
 
 // the tile geometry, for the K multiple check
 #define B1_K_ALIGN 256
@@ -41,7 +44,7 @@ static const struct b1_shape b1_shapes[] = {
 // batch. dtypes and contiguity are checked by each caller against its own types,
 // because the runner has none.
 static inline const char * b1_route_tag(int64_t m, int64_t k, int64_t n) {
-    if (n != B1_N) {
+    if (n != B1_N && n != B1_N_MIN) {
         return 0;
     }
     if (k % B1_K_ALIGN != 0) {

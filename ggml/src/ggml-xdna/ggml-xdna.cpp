@@ -5130,11 +5130,18 @@ static enum ggml_status ggml_backend_xdna_b1_dispatch(
 
     // one engine per artifact tag, opened on the first node that needs it
     static std::map<std::string, std::unique_ptr<b1::engine, void (*)(b1::engine *)>> b1_engines;
-    auto it = b1_engines.find(route.tag);
+    // two artifact sets now exist per shape, so the key carries the batch: a cache keyed on the
+    // tag alone would run an N=64 graph with N=512 instructions, silently
+    const std::string engine_key = std::string(route.tag) + "@" + std::to_string(node->ne[1]);
+    auto it = b1_engines.find(engine_key);
     if (it == b1_engines.end()) {
-        const char * dir = std::getenv("GGML_XDNA_B1_DIR");
+        const bool prefill_set = node->ne[1] == B1_N;
+        const char * dir = std::getenv(prefill_set ? "GGML_XDNA_B1_DIR" : "GGML_XDNA_B1_DIR64");
         if (dir == nullptr || dir[0] == '\0') {
-            std::fprintf(stderr, "ggml_xdna: B1 needs GGML_XDNA_B1_DIR pointing at the AOT pairs\n");
+            std::fprintf(stderr,
+                         "ggml_xdna: B1 needs %s for N=%lld\n",
+                         prefill_set ? "GGML_XDNA_B1_DIR" : "GGML_XDNA_B1_DIR64",
+                         (long long) node->ne[1]);
             return GGML_STATUS_FAILED;
         }
         const std::string base = dir;
@@ -5142,9 +5149,9 @@ static enum ggml_status ggml_backend_xdna_b1_dispatch(
             auto * raw = b1::open((base + "/" + route.tag + ".xclbin").c_str(),
                                   (base + "/" + route.tag + ".insts.bin").c_str());
             it = b1_engines.emplace(
-                route.tag,
+                engine_key,
                 std::unique_ptr<b1::engine, void (*)(b1::engine *)>(raw, b1::close)).first;
-            std::fprintf(stderr, "ggml_xdna: B1 opened %s\n", route.tag);
+            std::fprintf(stderr, "ggml_xdna: B1 opened %s (N=%lld)\n", route.tag, (long long) node->ne[1]);
         } catch (const std::exception & ex) {
             std::fprintf(stderr, "ggml_xdna: B1 open failed for %s: %s\n", route.tag, ex.what());
             return GGML_STATUS_FAILED;
