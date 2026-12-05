@@ -5377,6 +5377,29 @@ static bool ggml_backend_xdna_device_supports_op(
     if (ggml_xdna_b1_enabled() && ggml_xdna_b1_supports_op(op)) {
         return true;
     }
+    // Why the route passed on this node, once per distinct reason and shape, when asked. A gate
+    // that refuses silently is how a 152 -> 44 coverage loss went unnoticed, and how an N=1 graph
+    // under llama-server looked like a broken route.
+    if (ggml_xdna_b1_enabled() && std::getenv("GGML_XDNA_B1_WHY") != nullptr &&
+        op != nullptr && op->op == GGML_OP_MUL_MAT &&
+        op->src[0] != nullptr && op->src[1] != nullptr) {
+        const char * why = ggml_xdna_b1_refusal(op);
+        if (why != nullptr) {
+            static std::set<std::string> seen;
+            char key[256];
+            std::snprintf(key, sizeof(key), "%s | w=%s a=%s out=%s M=%lld K=%lld N=%lld buft=%s",
+                          why,
+                          ggml_type_name(op->src[0]->type), ggml_type_name(op->src[1]->type),
+                          ggml_type_name(op->type),
+                          (long long) op->src[0]->ne[1], (long long) op->src[0]->ne[0],
+                          (long long) op->ne[1],
+                          op->src[0]->buffer != nullptr
+                              ? ggml_backend_buffer_name(op->src[0]->buffer) : "(none)");
+            if (seen.insert(key).second) {
+                std::fprintf(stderr, "XDNA_B1_WHY %s\n", key);
+            }
+        }
+    }
     if (ggml_backend_xdna_bo_buft_enabled()) {
         // Only the matmul is claimed. The old code claimed 19 ops because the BO
         // buffer type is not host-visible, and ggml-backend aborts when a node is

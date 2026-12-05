@@ -103,7 +103,34 @@ static inline bool ggml_xdna_b1_route_of(const ggml_tensor * op, ggml_xdna_b1_ro
 }
 
 
-// what supports_op must answer: may the B1 route run this node?
+// Why a node was refused. Same checks, in the same order, returning the first failing one.
+//
+// A gate that says "no" without saying why cost half a day twice: once with GGML_CPU_REPACK=ON
+// (coverage fell 152 -> 44 silently) and once with llama-server's N=1 graphs. Call this only when
+// a diagnostic is armed; the hot path does not pay for it.
+static inline const char * ggml_xdna_b1_refusal(const ggml_tensor * op) {
+    if (op->op != GGML_OP_MUL_MAT)              return "not a MUL_MAT";
+    const ggml_tensor * w = op->src[0];
+    const ggml_tensor * a = op->src[1];
+    if (w == NULL || a == NULL)                 return "null operand";
+    if (!ggml_xdna_b1_weight_type_ok(w->type))  return "weight type not Q4_K/Q6_K/Q8_0";
+    if (a->type != GGML_TYPE_BF16 &&
+        a->type != GGML_TYPE_F32)               return "activation type not BF16/F32";
+    if (op->type != GGML_TYPE_F32)              return "output type not F32";
+    if (!ggml_is_contiguous(w) ||
+        !ggml_is_contiguous(a) ||
+        !ggml_is_contiguous(op))                return "non-contiguous operand";
+    if (a->ne[0] != w->ne[0])                   return "K mismatch between operands";
+    if (w->ne[2] != 1 || w->ne[3] != 1 ||
+        a->ne[2] != 1 || a->ne[3] != 1 ||
+        op->ne[2] != 1 || op->ne[3] != 1)       return "extra batch dimensions";
+    if (op->ne[0] != w->ne[1])                  return "output rows != weight rows";
+    if (b1_route_tag(w->ne[1], w->ne[0], op->ne[1]) == NULL)
+                                                return "shape or batch not in the table (N must be 512)";
+    if (a->ne[1] != op->ne[1])                  return "activation N != output N";
+    return NULL;
+}
+
 static inline bool ggml_xdna_b1_supports_op(const ggml_tensor * op) {
     return ggml_xdna_b1_route_of(op, NULL);
 }
