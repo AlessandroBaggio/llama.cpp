@@ -5397,6 +5397,34 @@ static bool ggml_backend_xdna_device_supports_op(
                               ? ggml_backend_buffer_name(op->src[0]->buffer) : "(none)");
             if (seen.insert(key).second) {
                 std::fprintf(stderr, "XDNA_B1_WHY %s\n", key);
+            // The oracle for the repack inverse: dump the weight's bytes as ggml left them, once
+            // per tensor, so an inverse can be checked byte-exact against the GGUF's plain bytes
+            // for the same tensor. Only for the types and shapes the route would have claimed.
+            const char * rdir = std::getenv("GGML_XDNA_B1_DUMP_REPACK");
+            if (rdir != nullptr && rdir[0] != '\0' && ggml_xdna_b1_weight_type_ok(op->src[0]->type)) {
+                static std::set<std::string> dumped;
+                const char * nm = op->src[0]->name != nullptr ? op->src[0]->name : "unnamed";
+                if (dumped.insert(nm).second) {
+                    const size_t bytes = ggml_nbytes(op->src[0]);
+                    char path[512];
+                    std::snprintf(path, sizeof(path), "%s/%s.bin", rdir, nm);
+                    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+                    f.write(static_cast<const char *>(op->src[0]->data),
+                            static_cast<std::streamsize>(bytes));
+                    std::snprintf(path, sizeof(path), "%s/%s.txt", rdir, nm);
+                    std::ofstream m(path, std::ios::trunc);
+                    m << "name " << nm << "\ntype " << (int) op->src[0]->type
+                      << "\nne0 " << (long long) op->src[0]->ne[0]
+                      << "\nne1 " << (long long) op->src[0]->ne[1]
+                      << "\nbytes " << bytes
+                      << "\nbuft " << (op->src[0]->buffer != nullptr
+                                       ? ggml_backend_buffer_name(op->src[0]->buffer) : "(none)")
+                      << "\n";
+                    std::fprintf(stderr, "XDNA_B1_DUMP_REPACK %s %zu B (%s)\n", nm, bytes,
+                                 op->src[0]->buffer != nullptr
+                                     ? ggml_backend_buffer_name(op->src[0]->buffer) : "(none)");
+                }
+            }
             }
         }
     }
