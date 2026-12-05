@@ -8,7 +8,8 @@
 #endif
 #include "ggml-xdna-sha256.h"
 #include "b1_gate.h"      // the B1 route's gate, shared with its self-test
-#include "b1_dispatch.h"  // and its XRT dispatch; nothing opens until GGML_XDNA_B1 is set
+#include "b1_dispatch.h"
+#include "b1_repack.h"   // undo ggmls Q4_K repack, when the weights buffer is the repack one  // and its XRT dispatch; nothing opens until GGML_XDNA_B1 is set
 
 #ifdef _WIN32
 #include <windows.h>
@@ -5090,6 +5091,7 @@ static ggml_backend_buffer_t ggml_backend_xdna_device_buffer_from_host_ptr(
 // The XRT side of the route lives here rather than at the top of the file so that the backend
 // still builds without the AOT artifacts present: nothing is opened until the flag is on.
 #include "b1_dispatch.h"
+#include "b1_repack.h"   // undo ggmls Q4_K repack, when the weights buffer is the repack one
 
 // Executes one MUL_MAT on the NPU. Reached only from graph_compute_single_node, only when the
 // opt-in is set and the gate accepted the node, so shape, dtypes and contiguity are known good.
@@ -5176,6 +5178,27 @@ static enum ggml_status ggml_backend_xdna_b1_dispatch(
             const size_t row_size = ggml_row_size(w->type, k);
             std::vector<float> row(static_cast<size_t>(k));
             const auto * src = static_cast<const uint8_t *>(w->data);
+
+            // With GGML_CPU_REPACK=ON the CPU buffer rewrote this weight into block_q4_Kx8 in
+            // place, and ggml cannot read it back (the repack buffer sets get_tensor = nullptr).
+            // Recover the plain blocks before dequantising; refuse loudly for a type whose inverse
+            // is not implemented rather than dequantise the wrong bytes.
+            std::vector<uint8_t> unpacked;
+            if (b1::is_repacked_buffer(w->buffer != nullptr
+                                           ? ggml_backend_buffer_name(w->buffer) : nullptr)) {
+                if (w->type == GGML_TYPE_Q4_K && b1::unpack_q4_Kx8(src, m, k, unpacked)) {
+                    src = unpacked.data();
+                    std::fprintf(stderr, "ggml_xdna: B1 unpacked repacked %s\n",
+                                 w->name != nullptr ? w->name : "(unnamed)");
+                } else {
+                    std::fprintf(stderr,
+                                 "ggml_xdna: B1 cannot read repacked %s (type %s): inverse not "
+                                 "implemented for this type\n",
+                                 w->name != nullptr ? w->name : "(unnamed)",
+                                 ggml_type_name(w->type));
+                    return GGML_STATUS_FAILED;
+                }
+            }
             for (int64_t r = 0; r < m; ++r) {
                 traits->to_float(src + static_cast<size_t>(r) * row_size, row.data(), k);
                 uint16_t * out = dst + static_cast<size_t>(r) * static_cast<size_t>(k);
