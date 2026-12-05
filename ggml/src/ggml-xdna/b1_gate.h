@@ -20,6 +20,18 @@
 #include <cstdint>
 #include <cstring>
 #include <cstdlib>
+#include <string>
+
+// A weight whose buffer is the CPU repack one is not row-contiguous any more: ggml interleaved
+// eight rows per block in place. The route can still read it -- b1_repack.h undoes the layout --
+// so the contiguity requirement is replaced by that knowledge, not dropped.
+static inline bool ggml_xdna_b1_is_repacked(const ggml_tensor * w) {
+    if (w == NULL || w->buffer == NULL) {
+        return false;
+    }
+    const char * name = ggml_backend_buffer_name(w->buffer);
+    return name != NULL && std::string(name).find("REPACK") != std::string::npos;
+}
 
 // opt-in, default off: an unset variable must behave exactly like the build before this file
 static inline bool ggml_xdna_b1_enabled(void) {
@@ -78,7 +90,8 @@ static inline bool ggml_xdna_b1_route_of(const ggml_tensor * op, ggml_xdna_b1_ro
     // Scheduling runs before buffer allocation; dispatch validates the actual buffers.
     // the buffers travel as plain rows: a view or a permute would be copied linearly
     // and silently produce wrong numbers
-    if (!ggml_is_contiguous(w) || !ggml_is_contiguous(a) || !ggml_is_contiguous(d)) {
+    if (!(ggml_is_contiguous(w) || ggml_xdna_b1_is_repacked(w)) ||
+        !ggml_is_contiguous(a) || !ggml_is_contiguous(d)) {
         return false;
     }
     // K must agree between the two operands before the shape table means anything

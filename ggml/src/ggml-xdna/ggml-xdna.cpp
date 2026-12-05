@@ -5184,6 +5184,12 @@ static enum ggml_status ggml_backend_xdna_b1_dispatch(
             // Recover the plain blocks before dequantising; refuse loudly for a type whose inverse
             // is not implemented rather than dequantise the wrong bytes.
             std::vector<uint8_t> unpacked;
+            if (std::getenv("GGML_XDNA_B1_WHY") != nullptr) {
+                std::fprintf(stderr, "XDNA_B1_DISPATCH %s type=%s buft=%s\\n",
+                             w->name != nullptr ? w->name : "(unnamed)",
+                             ggml_type_name(w->type),
+                             w->buffer != nullptr ? ggml_backend_buffer_name(w->buffer) : "(none)");
+            }
             if (b1::is_repacked_buffer(w->buffer != nullptr
                                            ? ggml_backend_buffer_name(w->buffer) : nullptr)) {
                 if (w->type == GGML_TYPE_Q4_K && b1::unpack_q4_Kx8(src, m, k, unpacked)) {
