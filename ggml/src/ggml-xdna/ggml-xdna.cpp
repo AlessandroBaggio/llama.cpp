@@ -7,6 +7,8 @@
 #include "ggml-impl.h"
 #endif
 #include "ggml-xdna-sha256.h"
+#include "b1_gate.h"      // the B1 route's gate, shared with its self-test
+#include "b1_dispatch.h"  // and its XRT dispatch; nothing opens until GGML_XDNA_B1 is set
 
 #ifdef _WIN32
 #include <windows.h>
@@ -1602,6 +1604,15 @@ struct ggml_xdna_fn_timer {
 static void ggml_backend_xdna_free(ggml_backend_t backend) {
     auto * ctx =
         static_cast<ggml_backend_xdna_backend_context *>(backend->context);
+    if (ctx != nullptr && (ctx->b1_completed != 0 || !ctx->b1_weight_bos.empty())) {
+        std::fprintf(stderr, "XDNA_B1 completed=%llu weight_bos=%zu weight_bo_bytes=%zu\n",
+                     static_cast<unsigned long long>(ctx->b1_completed),
+                     ctx->b1_weight_bos.size(), ctx->b1_weight_bytes);
+        std::fprintf(stderr, "XDNA_B1_PHASES weight_prepare_ms=%.2f activation_convert_ms=%.2f "
+                             "input_setup_ms=%.2f submit_wait_ms=%.2f output_copy_ms=%.2f\n",
+                     ctx->b1_weight_ms, ctx->b1_activation_ms, ctx->b1_input_ms,
+                     ctx->b1_submit_wait_ms, ctx->b1_output_ms);
+    }
 #if defined(GGML_XDNA_FFN_HOST_TEST)
     auto * test_owner = ctx == nullptr ? nullptr :
         static_cast<ggml_backend_xdna_ffn_test_owner *>(ctx->atomic_ffn_test_owner);
@@ -1879,6 +1890,11 @@ static void ggml_backend_xdna_copy_batch_output(
     }
 }
 
+// Defined further down, after the XRT dispatch header: forward declared so the early branch in
+// graph_compute_single_node can call it.
+static enum ggml_status ggml_backend_xdna_b1_dispatch(
+        ggml_backend_t backend, struct ggml_tensor * node);
+
 static enum ggml_status ggml_backend_xdna_graph_compute_single_node(
         ggml_backend_t backend, struct ggml_tensor * node);
 
@@ -1910,6 +1926,7 @@ static enum ggml_status ggml_backend_xdna_graph_compute_single_node(
     // gate and up. Placed before the Q4_K path because the two are told apart by the
     // weight type alone, and the Q4_K branch would otherwise never see a Q8_0 tensor.
     auto * q8_ctx = static_cast<ggml_backend_xdna_backend_context *>(backend->context);
+
     if (src0->type == GGML_TYPE_Q8_0 && q8_ctx != nullptr && q8_ctx->q8_gate_up.available &&
         src0->ne[0] == 2560 && src0->ne[1] == 9216 &&
         src1->ne[0] == 2560 && src1->ne[1] == 1 && node->type == GGML_TYPE_F32) {
@@ -2368,6 +2385,17 @@ static enum ggml_status ggml_backend_xdna_graph_compute(
     int compute_nodes = 0;
     unsigned long long xdna_cpu_fallbacks = 0;
     int view_nodes = 0;
+    const bool b1_enabled = ggml_xdna_b1_enabled();
+    const size_t b1_weights_before = b1_enabled ? ctx->b1_weight_bos.size() : 0;
+    const double b1_wait_before = b1_enabled ? ctx->b1_submit_wait_ms : 0;
+    int b1_expected = 0;
+    int b1_completed = 0;
+    if (b1_enabled) {
+        for (int i = 0; i < n_nodes; ++i) {
+            const auto * node = ggml_graph_node(cgraph, i);
+            b1_expected += node != nullptr && ggml_xdna_b1_supports_op(node);
+        }
+    }
 
     for (int i = 0; i < n_nodes; ++i) {
         struct ggml_tensor * node =
@@ -2389,9 +2417,23 @@ static enum ggml_status ggml_backend_xdna_graph_compute(
             ++view_nodes;
             continue;
         }
+        if (b1_enabled && ggml_xdna_b1_supports_op(node)) {
+            const auto status = ggml_backend_xdna_b1_dispatch(backend, node);
+            if (status != GGML_STATUS_SUCCESS) {
+                std::fprintf(stderr, "ggml_xdna: B1 split coverage failed: completed=%d expected=%d\n",
+                             b1_completed, b1_expected);
+                return status;
+            }
+            ++b1_completed;
+            ++compute_nodes;
+            continue;
+        }
         const char * fusion_env = std::getenv("GGML_XDNA_GATE_UP_FUSION");
         if (fusion_env != nullptr && std::strcmp(fusion_env, "1") == 0 && i + 1 < n_nodes) {
             struct ggml_tensor * mate = ggml_graph_node(cgraph, i + 1);
+            if (b1_enabled && mate != nullptr && ggml_xdna_b1_supports_op(mate)) {
+                mate = nullptr;
+            }
             const int64_t max_tokens = ggml_xdna::q4_is_batched(ctx->q4_artifact_profile) ? 8 : 1;
             if (ctx->q4_m9216_available && ggml_backend_xdna_gate_up_nodes_eligible(node, mate, max_tokens)) {
                 const int fused = ggml_backend_xdna_run_gate_up_pair(
@@ -2566,6 +2608,15 @@ static enum ggml_status ggml_backend_xdna_graph_compute(
         ++compute_nodes;
     }
 
+    if (b1_expected != 0 || b1_completed != 0) {
+        std::fprintf(stderr, "ggml_xdna: B1 split coverage completed=%d expected=%d "
+                             "new_weight_bos=%zu submit_wait_ms=%.3f\n",
+                     b1_completed, b1_expected, ctx->b1_weight_bos.size() - b1_weights_before,
+                     ctx->b1_submit_wait_ms - b1_wait_before);
+        if (b1_completed != b1_expected) {
+            return GGML_STATUS_FAILED;
+        }
+    }
     const char * fusion_env = std::getenv("GGML_XDNA_GATE_UP_FUSION");
     if (xdna_cpu_fallbacks > 0) {
         std::fprintf(stderr, "ggml_xdna: %llu node(s) fell back to the CPU delegate\n",
@@ -4490,12 +4541,30 @@ static void ggml_backend_xdna_install_crash_hooks() {
     _set_invalid_parameter_handler(ggml_backend_xdna_invalid_parameter);
 }
 
+// defined further down, next to the B1 dispatch it belongs to
+static void b1_register_census(void);
+
 static ggml_backend_t ggml_backend_xdna_device_init(
         ggml_backend_dev_t dev,
         const char * params) {
     // Installed before anything touches the device: the fastfail happens during
     // model load, so an hook registered later would miss it entirely.
     ggml_backend_xdna_install_crash_hooks();
+    // The census hook is registered here, at device init, and not on the first dispatch: a hook
+    // registered by the first dispatch misses the first graph, because that graph's census runs
+    // before its own dispatch does. Same reason as the crash hooks above.
+    // observed, not assumed: whether the opt-in reached this process at all
+    {
+        const char * flag = std::getenv("GGML_XDNA_B1");
+        const char * dir = std::getenv("GGML_XDNA_B1_DIR");
+        std::fprintf(stderr, "ggml_xdna: B1 init flag=%s enabled=%d dir=%s\n",
+                     flag != nullptr ? flag : "(unset)",
+                     ggml_xdna_b1_enabled() ? 1 : 0,
+                     dir != nullptr ? dir : "(unset)");
+    }
+    if (ggml_xdna_b1_enabled()) {
+        b1_register_census();
+    }
     ggml_backend_xdna_context * device_ctx =
         ggml_backend_xdna_get_context(dev);
 
@@ -5014,6 +5083,258 @@ static ggml_backend_buffer_t ggml_backend_xdna_device_buffer_from_host_ptr(
     return ggml_backend_cpu_buffer_from_ptr(ptr, size);
 }
 
+// The B1 route's gate, one definition shared with the standalone self-test.
+// Opt-in: with GGML_XDNA_B1 unset these functions answer false and nothing changes.
+#include "b1_gate.h"
+
+// The XRT side of the route lives here rather than at the top of the file so that the backend
+// still builds without the AOT artifacts present: nothing is opened until the flag is on.
+#include "b1_dispatch.h"
+
+// Executes one MUL_MAT on the NPU. Reached only from graph_compute_single_node, only when the
+// opt-in is set and the gate accepted the node, so shape, dtypes and contiguity are known good.
+//
+// Weight BOs belong to the backend instance and are released at teardown.
+// [GGML_XDNA_B1] the whole-graph census hook. ggml-base owns the graph; this file owns the
+// predicate and the count. Registered on the first dispatch, and only when the route is on.
+extern "C" void ggml_b1_set_census(int (*fn)(const struct ggml_tensor * const *, int), const int * completed);
+static int g_b1_dispatched_total = 0;   // single dispatch in flight, guarded by b1_mutex below
+
+static int b1_census_eligible(const struct ggml_tensor * const * nodes, int n_nodes);
+
+static void b1_register_census(void) {
+    static bool done = false;
+    if (!done) {
+        done = true;
+        ggml_b1_set_census(b1_census_eligible, &g_b1_dispatched_total);
+    }
+}
+
+// the hook wants a plain int; the census returns a struct with the MUL_MAT total as well
+static int b1_census_eligible(const struct ggml_tensor * const * nodes, int n_nodes) {
+    return ggml_xdna_b1_census_nodes(nodes, n_nodes).eligible;
+}
+
+static enum ggml_status ggml_backend_xdna_b1_dispatch(
+        ggml_backend_t backend, struct ggml_tensor * node) {
+    auto * ctx = static_cast<ggml_backend_xdna_backend_context *>(backend->context);
+    ggml_xdna_b1_route route{ nullptr, false };
+    if (!ggml_xdna_b1_route_of(node, &route)) {
+        return GGML_STATUS_FAILED;   // the gate and the dispatcher disagreed: refuse, never guess
+    }
+
+    static std::mutex b1_mutex;
+    std::lock_guard<std::mutex> lock(b1_mutex);
+
+    // one engine per artifact tag, opened on the first node that needs it
+    static std::map<std::string, std::unique_ptr<b1::engine, void (*)(b1::engine *)>> b1_engines;
+    auto it = b1_engines.find(route.tag);
+    if (it == b1_engines.end()) {
+        const char * dir = std::getenv("GGML_XDNA_B1_DIR");
+        if (dir == nullptr || dir[0] == '\0') {
+            std::fprintf(stderr, "ggml_xdna: B1 needs GGML_XDNA_B1_DIR pointing at the AOT pairs\n");
+            return GGML_STATUS_FAILED;
+        }
+        const std::string base = dir;
+        try {
+            auto * raw = b1::open((base + "/" + route.tag + ".xclbin").c_str(),
+                                  (base + "/" + route.tag + ".insts.bin").c_str());
+            it = b1_engines.emplace(
+                route.tag,
+                std::unique_ptr<b1::engine, void (*)(b1::engine *)>(raw, b1::close)).first;
+            std::fprintf(stderr, "ggml_xdna: B1 opened %s\n", route.tag);
+        } catch (const std::exception & ex) {
+            std::fprintf(stderr, "ggml_xdna: B1 open failed for %s: %s\n", route.tag, ex.what());
+            return GGML_STATUS_FAILED;
+        }
+    }
+    b1::engine * e = it->second.get();
+
+    const struct ggml_tensor * w = node->src[0];
+    const struct ggml_tensor * a = node->src[1];
+    for (const ggml_tensor * tensor : {w, a, static_cast<const ggml_tensor *>(node)}) {
+        if (tensor->data == nullptr || tensor->buffer == nullptr ||
+            !ggml_backend_buffer_is_host(tensor->buffer)) {
+            std::fprintf(stderr, "ggml_xdna: B1 requires allocated host-accessible buffers\n");
+            return GGML_STATUS_FAILED;
+        }
+    }
+    const int64_t m = w->ne[1];
+    const int64_t k = w->ne[0];
+    const int64_t n = node->ne[1];
+    const size_t a_bytes = static_cast<size_t>(m) * static_cast<size_t>(k) * 2;
+
+    // resident weights: dequantised once per tensor, straight into the mapped BO
+    auto & b1_weight_bos = ctx->b1_weight_bos;
+    auto wb = b1_weight_bos.find(w);
+    if (wb == b1_weight_bos.end()) {
+        try {
+            const auto start = std::chrono::steady_clock::now();
+            auto bo = std::make_unique<xrt::bo>(b1::alloc_a(e, a_bytes));
+            auto * dst = static_cast<uint16_t *>(bo->map<void *>());
+            const ggml_type_traits * traits = ggml_get_type_traits(w->type);
+            const size_t row_size = ggml_row_size(w->type, k);
+            std::vector<float> row(static_cast<size_t>(k));
+            const auto * src = static_cast<const uint8_t *>(w->data);
+            for (int64_t r = 0; r < m; ++r) {
+                traits->to_float(src + static_cast<size_t>(r) * row_size, row.data(), k);
+                uint16_t * out = dst + static_cast<size_t>(r) * static_cast<size_t>(k);
+                for (int64_t i = 0; i < k; ++i) {
+                    out[i] = ggml_xdna_b1_f32_to_bf16(row[i]);
+                }
+            }
+            bo->sync(XCL_BO_SYNC_BO_TO_DEVICE);   // once, at the end of the tensor
+            wb = b1_weight_bos.emplace(w, std::move(bo)).first;
+            ctx->b1_weight_bytes += a_bytes;
+            ctx->b1_weight_ms += std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - start).count();
+        } catch (const std::exception & ex) {
+            std::fprintf(stderr, "ggml_xdna: B1 weight upload failed: %s\n", ex.what());
+            return GGML_STATUS_FAILED;
+        }
+    }
+
+    // activations: bf16 as-is, or f32 converted per call
+    std::vector<uint16_t> act_bf16;
+    const void * act = a->data;
+    if (route.act_f32) {
+        const auto start = std::chrono::steady_clock::now();
+        const size_t count = static_cast<size_t>(n) * static_cast<size_t>(k);
+        act_bf16.resize(count);
+        const auto * src = static_cast<const float *>(a->data);
+        for (size_t i = 0; i < count; ++i) {
+            act_bf16[i] = ggml_xdna_b1_f32_to_bf16(src[i]);
+        }
+        act = act_bf16.data();
+        ctx->b1_activation_ms += std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - start).count();
+    }
+
+    try {
+        b1_register_census();
+        b1::transfer_times times;
+        ctx->b1_submit_wait_ms += b1::run(e, *wb->second, act, static_cast<size_t>(n) * static_cast<size_t>(k) * 2,
+                static_cast<float *>(node->data),
+                static_cast<size_t>(m) * static_cast<size_t>(n) * sizeof(float), &times);
+        ctx->b1_input_ms += times.input_ms;
+        // Diagnostic: substitute a CPU matmul without changing placement or the rest of the graph.
+        if (const char * replay_mode = std::getenv("GGML_XDNA_B1_CPU_REPLAY")) {
+            if (!ctx->b1_replay_cpu) {
+                ctx->b1_replay_cpu = std::shared_ptr<ggml_backend>(ggml_backend_xdna_make_cpu_delegate(8), ggml_backend_free);
+            }
+            if (!ctx->b1_replay_cpu) {
+                throw std::runtime_error("B1 CPU replay backend unavailable");
+            }
+            const auto dense_bf16 = [](ggml_tensor t, const void * data) {
+                t.type = GGML_TYPE_BF16;
+                t.buffer = nullptr;
+                t.data = const_cast<void *>(data);
+                t.nb[0] = sizeof(uint16_t);
+                for (int i = 1; i < GGML_MAX_DIMS; ++i) {
+                    t.nb[i] = t.nb[i - 1] * t.ne[i - 1];
+                }
+                return t;
+            };
+            auto rw = dense_bf16(*w, wb->second->map<void *>());
+            auto ra = dense_bf16(*a, act);
+            const bool original = std::strcmp(replay_mode, "original") == 0;
+            if (!original && std::strcmp(replay_mode, "bf16") != 0) {
+                throw std::runtime_error("GGML_XDNA_B1_CPU_REPLAY must be bf16 or original");
+            }
+            auto rd = *node;
+            std::vector<float> output(static_cast<size_t>(m) * n);
+            rd.buffer = nullptr;
+            rd.data = output.data();
+            rd.src[0] = original ? const_cast<ggml_tensor *>(w) : &rw;
+            rd.src[1] = original ? const_cast<ggml_tensor *>(a) : &ra;
+            ggml_tensor * replay_node = &rd;
+            ggml_cgraph replay = {};
+            replay.size = replay.n_nodes = 1;
+            replay.nodes = &replay_node;
+            auto cpu = ctx->b1_replay_cpu.get();
+            if (cpu->iface.graph_compute(cpu, &replay) != GGML_STATUS_SUCCESS) {
+                throw std::runtime_error("B1 CPU replay compute failed");
+            }
+            const auto * actual = static_cast<const float *>(node->data);
+            double squared_error = 0, squared_ref = 0;
+            float max_abs = 0;
+            for (size_t i = 0; i < output.size(); ++i) {
+                const float d = std::abs(actual[i] - output[i]);
+                if (!std::isfinite(d)) throw std::runtime_error("non-finite B1 replay difference");
+                max_abs = std::max(max_abs, d);
+                squared_error += double(d) * d;
+                squared_ref += double(output[i]) * output[i];
+            }
+            std::fprintf(stderr, "XDNA_B1_CPU_REPLAY %s max_abs=%.8g rel_l2=%.8g\n", w->name,
+                         max_abs, squared_ref > 0 ? std::sqrt(squared_error / squared_ref) : std::sqrt(squared_error));
+            std::memcpy(node->data, output.data(), output.size() * sizeof(float));
+        }
+        g_b1_dispatched_total += 1;   // after b1::run returned, so a throw above is not counted
+        ctx->b1_output_ms += times.output_ms;
+        // [GGML_XDNA_B1_DUMP] one-shot dump of a real dispatch, for the replay that decides whether
+        // the route or the reference is the one disagreeing with the CPU. Files: act.bf16, c.f32 and
+        // meta.txt with tag, m, k, n and the weight tensor name.
+        {
+            static std::set<std::string> dumped_tags;
+            const auto write_file = [](const std::filesystem::path & path, const void * p, size_t bytes) {
+                std::ofstream f(path, std::ios::binary | std::ios::trunc);
+                f.exceptions(std::ios::failbit | std::ios::badbit);
+                f.write(static_cast<const char *>(p), static_cast<std::streamsize>(bytes));
+                f.close();
+            };
+            const char * dir = std::getenv("GGML_XDNA_B1_DUMP");
+            // Bound capture to one full benchmark pass per tag, rather than truncating gate/up at 40.
+            const char * dump_all = std::getenv("GGML_XDNA_B1_DUMP_ALL");
+            if (dump_all != nullptr && dump_all[0] != '\0') {
+                static int all_index = 0;
+                const std::string spec = dump_all;
+                const size_t colon = spec.rfind(':');
+                const std::string tag = colon == std::string::npos ? std::string() : spec.substr(colon + 1);
+                const bool known_tag = std::any_of(std::begin(b1_shapes), std::end(b1_shapes),
+                    [&](const b1_shape & shape) { return tag == shape.tag; });
+                if (colon == 0 || !known_tag) {
+                    throw std::runtime_error("GGML_XDNA_B1_DUMP_ALL must be directory:artifact_tag");
+                }
+                if (tag == route.tag && all_index < 152) {
+                    const auto stem = std::filesystem::path(spec.substr(0, colon)) /
+                        (tag + "_" + std::to_string(all_index));
+                    write_file(stem.string() + "_act.bf16", act, static_cast<size_t>(n) * static_cast<size_t>(k) * 2);
+                    write_file(stem.string() + "_c.f32", node->data, static_cast<size_t>(m) * static_cast<size_t>(n) * sizeof(float));
+                    std::ofstream meta(stem.string() + "_meta.txt", std::ios::trunc);
+                    meta.exceptions(std::ios::failbit | std::ios::badbit);
+                    meta << "tag " << route.tag << "\nm " << m << "\nk " << k << "\nn " << n
+                         << "\nweight " << w->name << "\n";
+                    meta.close();
+                    ++all_index;
+                }
+            }
+            if (dir != nullptr && dir[0] != '\0' && dumped_tags.insert(route.tag).second) {
+                const std::string base = std::string(dir) + "/" + route.tag;
+                write_file(base + "_act.bf16", act,
+                           static_cast<size_t>(n) * static_cast<size_t>(k) * 2);
+                write_file(base + "_c.f32", node->data,
+                           static_cast<size_t>(m) * static_cast<size_t>(n) * sizeof(float));
+                std::ofstream meta(base + "_meta.txt", std::ios::trunc);
+                meta.exceptions(std::ios::failbit | std::ios::badbit);
+                meta << "tag " << route.tag << "\n"
+                     << "m " << m << "\n"
+                     << "k " << k << "\n"
+                     << "n " << n << "\n"
+                     << "weight " << (w->name != nullptr ? w->name : "(unnamed)") << "\n"
+                     << "wtype " << static_cast<int>(w->type) << "\n"
+                     << "act_f32 " << (route.act_f32 ? 1 : 0) << "\n";
+                meta.close();
+                std::fprintf(stderr, "ggml_xdna: B1 dump written to %s (%s %lldx%lldx%lld)\n",
+                             dir, route.tag, (long long) m, (long long) k, (long long) n);
+            }
+        }
+    } catch (const std::exception & ex) {
+        std::fprintf(stderr, "ggml_xdna: B1 dispatch failed: %s\n", ex.what());
+        return GGML_STATUS_FAILED;
+    }
+    ++ctx->b1_completed;
+    return GGML_STATUS_SUCCESS;
+}
 static bool ggml_backend_xdna_device_supports_op(
         ggml_backend_dev_t dev,
         const struct ggml_tensor * op) {
@@ -5050,6 +5371,12 @@ static bool ggml_backend_xdna_device_supports_op(
                 std::fprintf(stderr, "XDNA_SO_CENSUS %s\n", k1);
             }
         }
+    // B1: the bf16 GEMM route claims its own nodes and nothing else. Checked before the BO
+    // buffer type because this route does not need it -- its operands are plain bf16 rows.
+    // The gate is b1_gate.h, the same one the standalone self-test calls.
+    if (ggml_xdna_b1_enabled() && ggml_xdna_b1_supports_op(op)) {
+        return true;
+    }
     if (ggml_backend_xdna_bo_buft_enabled()) {
         // Only the matmul is claimed. The old code claimed 19 ops because the BO
         // buffer type is not host-visible, and ggml-backend aborts when a node is

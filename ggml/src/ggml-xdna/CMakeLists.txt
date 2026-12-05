@@ -64,6 +64,7 @@ if(MSVC)
         ggml-xdna
         PRIVATE
         /Zc:__cplusplus
+        /EHsc
     )
 endif()
 

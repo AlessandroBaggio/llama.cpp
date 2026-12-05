@@ -2584,6 +2584,31 @@ enum ggml_status ggml_backend_sched_graph_compute(ggml_backend_sched_t sched, st
     return err;
 }
 
+// [GGML_XDNA_B1] Whole-graph census hook.
+//
+// supports_op cannot be used to count: it is a capability query that may be asked on the fallback
+// graph, several times for one node, or not at all. The graph itself is the only honest place, and
+// here it is still whole.
+//
+// ggml-base does not know the B1 predicate and should not learn it, so the backend that owns the
+// route registers it together with a pointer to its own completed-dispatch counter. With no
+// backend registered, this code does nothing at all.
+// shortcut: the comparison for a graph is printed on the NEXT compute call, because async returns
+// before the work finishes. The last graph of a run is therefore not reported; upgrade by moving
+// the report into ggml_backend_sched_synchronize when someone needs the final line.
+typedef int (*ggml_b1_census_fn)(const struct ggml_tensor * const * nodes, int n_nodes);
+static ggml_b1_census_fn g_b1_census_fn = nullptr;
+static const int *       g_b1_completed_ptr = nullptr;
+static int               g_b1_eligible_prev = -1;
+static int               g_b1_completed_at_arm = 0;
+static bool              g_b1_armed = false;
+static int               g_b1_graphs = 0;
+
+extern "C" GGML_API void ggml_b1_set_census(ggml_b1_census_fn fn, const int * completed) {
+    g_b1_census_fn = fn;
+    g_b1_completed_ptr = completed;
+}
+
 enum ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
 #if defined(GGML_XDNA_BUILD_DIAGNOSTICS)
     if (std::getenv("GGML_XDNA_EXECUTION_TRACE") != nullptr) {
@@ -2602,6 +2627,17 @@ enum ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sch
         ggml_backend_sched_reset(sched);
     }
 
+
+    // [GGML_XDNA_B1] census this graph before it is split, and report it here: eligibility is a
+    // property of the graph, so there is nothing to wait for and no partial count to explain.
+    if (g_b1_census_fn != nullptr) {
+        const int eligible = g_b1_census_fn(graph->nodes, graph->n_nodes);
+        if (eligible > 0) {
+            g_b1_graphs += 1;
+            std::fprintf(stderr, "XDNA_B1_CENSUS graph=%d eligible=%d nodes=%d\n",
+                         g_b1_graphs, eligible, graph->n_nodes);
+        }
+    }
     if (!sched->is_alloc) {
         if (!ggml_backend_sched_alloc_graph(sched, graph)) {
             return GGML_STATUS_ALLOC_FAILED;
@@ -2650,6 +2686,12 @@ enum ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sch
 
 void ggml_backend_sched_synchronize(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
+    // [GGML_XDNA_B1] the dispatched count is NOT reported here. A synchronize can happen in the
+    // middle of a graph -- observed: 44 of 88 dispatches at the first one -- so any read here is a
+    // partial count, and a partial count next to an exact eligibility number invites exactly the
+    // wrong conclusion. Dispatches are already reported reliably in two places: the per-split
+    // coverage lines and the teardown summary. This hook reports eligibility only, which is the
+    // number the split counters could never produce.
     for (int i = 0; i < sched->n_backends; i++) {
         ggml_backend_synchronize(sched->backends[i]);
     }

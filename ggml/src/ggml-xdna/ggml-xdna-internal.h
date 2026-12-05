@@ -173,6 +173,15 @@ struct ggml_backend_xdna_batched_state {
 };
 
 struct ggml_backend_xdna_backend_context {
+    std::unordered_map<const ggml_tensor *, std::unique_ptr<xrt::bo>> b1_weight_bos;
+    uint64_t b1_completed = 0;
+    size_t b1_weight_bytes = 0;
+    std::shared_ptr<ggml_backend> b1_replay_cpu;
+    double b1_weight_ms = 0;
+    double b1_activation_ms = 0;
+    double b1_input_ms = 0;
+    double b1_submit_wait_ms = 0;
+    double b1_output_ms = 0;
     ggml_backend_xdna_context * device_context = nullptr;
 
     // Shapes already verified numerically by this backend instance. Per instance, not per
