@@ -5401,7 +5401,9 @@ static bool ggml_backend_xdna_device_supports_op(
             // per tensor, so an inverse can be checked byte-exact against the GGUF's plain bytes
             // for the same tensor. Only for the types and shapes the route would have claimed.
             const char * rdir = std::getenv("GGML_XDNA_B1_DUMP_REPACK");
-            if (rdir != nullptr && rdir[0] != '\0' && ggml_xdna_b1_weight_type_ok(op->src[0]->type)) {
+            if (rdir != nullptr && rdir[0] != '\0' &&
+                op->src[0]->data != nullptr &&
+                ggml_xdna_b1_weight_type_ok(op->src[0]->type)) {
                 static std::set<std::string> dumped;
                 const char * nm = op->src[0]->name != nullptr ? op->src[0]->name : "unnamed";
                 if (dumped.insert(nm).second) {
