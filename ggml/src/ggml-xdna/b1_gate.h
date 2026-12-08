@@ -65,6 +65,12 @@ struct ggml_xdna_b1_route {
 };
 
 static inline int64_t ggml_xdna_b1_artifact_n(int64_t n) {
+    // the "off" arm of the A/B: without it the ladder would make the padding gain unmeasurable
+    // with the same invocation it was measured with, since the gate now always accepts the tail
+    const char * nopad = std::getenv("GGML_XDNA_B1_NOPAD");
+    if (nopad != nullptr && nopad[0] == '1') {
+        return n;
+    }
     // The smallest rung that covers n, but only above that rung's break-even: a rung of A rows
     // pays for itself above N > 0.41*A, measured 2.8 us/row here against 6.8 us/row on the CPU.
     // Below it the node is better left to the CPU, which happens by returning n unchanged -- no
