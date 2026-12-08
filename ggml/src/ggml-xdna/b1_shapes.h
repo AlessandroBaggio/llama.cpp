@@ -112,6 +112,8 @@ static const struct b1_artifact_fingerprint b1_fingerprints[] = {
     { "attn_gate.insts.bin",    64,  51728, 0x4345ec41u },
     { "attn_gate.xclbin",       64,  70508, 0x7238977au },
     { "attn_qkv.insts.bin",     64, 103440, 0x07547b84u },
+    { "ffn_gate.xclbin",       512,  71790, 0x1697cb22u },   // parametric + FINISH_EACH_ROW
+    { "ffn_gate.insts.bin",    512, 258064, 0xb6be5874u },   // parametric + FINISH_EACH_ROW
     { "attn_gate.xclbin",      512,  71790, 0xffbdceebu },   // parametric
     { "attn_gate.insts.bin",   256,  51728, 0x7dbe8821u },   // parametric
     { "attn_gate.insts.bin",   512,  51728, 0x38c077d9u },   // parametric
