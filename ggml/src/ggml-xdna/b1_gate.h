@@ -18,6 +18,7 @@
 #include "b1_shapes.h"
 
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <cstdlib>
 #include <string>
@@ -70,7 +71,9 @@ static inline bool ggml_xdna_b1_shared_enabled() {
 }
 static inline int64_t ggml_xdna_b1_artifact_n(int64_t n) {
     if (ggml_xdna_b1_shared_enabled()) {
-        return n == B1_N || n == B1_N_MID ? n : 0;
+        // 512 and 256 are the two streams the shared engine has always carried; 128 joins them
+        // when a third stream is configured, and is refused (0) otherwise
+        return n == B1_N || n == B1_N_MID || n == B1_N_LOW ? n : 0;
     }
     // the "off" arm of the A/B: without it the ladder would make the padding gain unmeasurable
     // with the same invocation it was measured with, since the gate now always accepts the tail
@@ -82,13 +85,13 @@ static inline int64_t ggml_xdna_b1_artifact_n(int64_t n) {
     // pays for itself above N > 0.41*A, measured 2.8 us/row here against 6.8 us/row on the CPU.
     // Below it the node is better left to the CPU, which happens by returning n unchanged -- no
     // rung equals it, so the gate refuses and the CPU runs the real rows instead of the padded ones.
-    static const int64_t rungs[] = { B1_N_MIN, B1_N_MID, B1_N };
+    static const int64_t rungs[] = { B1_N_MIN, B1_N_LOW, B1_N_MID, B1_N };
     for (size_t i = 0; i < sizeof(rungs)/sizeof(rungs[0]); ++i) {
         if (n <= rungs[i]) {
-            return n > (rungs[i] * 41) / 100 ? rungs[i] : n;
+            return n > (rungs[i] * 41) / 100 ? rungs[i] : -1;
         }
     }
-    return n;
+    return -1;
 }
 // Answers whether the route can run this node, and fills `out` when it can.
 static inline bool ggml_xdna_b1_route_of(const ggml_tensor * op, ggml_xdna_b1_route * out) {

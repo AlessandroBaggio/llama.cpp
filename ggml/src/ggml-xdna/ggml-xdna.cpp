@@ -5140,6 +5140,7 @@ static enum ggml_status ggml_backend_xdna_b1_dispatch(
         // them apart (attn_gate.insts.bin is 51728 B at both 256 and 512)
         const char * dir_env = engine_n == B1_N     ? "GGML_XDNA_B1_DIR"
                              : engine_n == B1_N_MID ? "GGML_XDNA_B1_DIR256"
+                             : engine_n == B1_N_LOW ? "GGML_XDNA_B1_DIR128"
                              :                          "GGML_XDNA_B1_DIR64";
         const char * dir = std::getenv(dir_env);
         if (dir == nullptr || dir[0] == '\0') {

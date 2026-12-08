@@ -38,6 +38,7 @@ static const struct b1_shape b1_shapes[] = {
 // pays for itself above 0.41 * its own N (2.8 us/row here against 6.8 us/row on the CPU).
 // Anything else falls through to the CPU.
 #define B1_N 512
+#define B1_N_LOW 128    // third stream in the shared engine only
 #define B1_N_MID 256
 #define B1_N_MIN 64
 
@@ -48,7 +49,7 @@ static const struct b1_shape b1_shapes[] = {
 // batch. dtypes and contiguity are checked by each caller against its own types,
 // because the runner has none.
 static inline const char * b1_route_tag(int64_t m, int64_t k, int64_t n) {
-    if (n != B1_N && n != B1_N_MID && n != B1_N_MIN) {
+    if (n != B1_N && n != B1_N_MID && n != B1_N_LOW && n != B1_N_MIN) {
         return 0;
     }
     if (k % B1_K_ALIGN != 0) {
@@ -116,6 +117,16 @@ static const struct b1_artifact_fingerprint b1_fingerprints[] = {
     { "ffn_down.xclbin",        64,  70508, 0x918275e5u },
     { "ffn_gate.insts.bin",     64, 116368, 0x4ea42bdfu },
     { "ffn_gate.xclbin",        64,  70508, 0x82705402u },
+    // N = 128, aot/b1n128 -- the small-server rung. One rung at a time: mixing 512 and 128
+    // would need eight contexts, which the device refuses.
+    { "attn_gate.insts.bin", 128, 51728, 0xc4ecf5c5u },
+    { "attn_gate.xclbin", 128, 73070, 0xfa4526a9u },
+    { "attn_qkv.insts.bin", 128, 103440, 0x37ccc470u },
+    { "attn_qkv.xclbin", 128, 73070, 0x3cd65ea8u },
+    { "ffn_down.insts.bin", 128, 32336, 0x2060d02bu },
+    { "ffn_down.xclbin", 128, 73070, 0xbd2dc539u },
+    { "ffn_gate.insts.bin", 128, 116368, 0x761ff843u },
+    { "ffn_gate.xclbin", 128, 73070, 0x4b7825c8u },
 };
 
 #define B1_FINGERPRINT_COUNT (sizeof(b1_fingerprints)/sizeof(b1_fingerprints[0]))
@@ -218,6 +229,7 @@ static const struct b1_shared_fingerprint b1_shared_fingerprints[] = {
     { "attn_qkv.insts.bin",  256, 103440, 0x260394f0u },
     { "ffn_down.insts.bin",  256,  32336, 0x4eac792fu },
     { "ffn_gate.insts.bin",  256, 116368, 0xbe74e183u },
+
 };
 
 #define B1_SHARED_FINGERPRINT_COUNT (sizeof(b1_shared_fingerprints)/sizeof(b1_shared_fingerprints[0]))
