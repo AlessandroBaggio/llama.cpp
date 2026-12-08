@@ -105,6 +105,17 @@ static const struct b1_artifact_fingerprint b1_fingerprints[] = {
     { "ffn_down.xclbin",       256,  73070, 0x13c0b879u },
     { "ffn_gate.insts.bin",    256, 116368, 0xbe74e183u },
     { "ffn_gate.xclbin",       256,  73070, 0x3ed83210u },
+    // N = 64, in aot/b1n64/ -- the batched-decode rung. Note the insts sizes repeat the 256 ones
+    // exactly (51728/103440/32336/116368): only the xclbin size differs, and only the hash is
+    // reliable for all eight
+    { "attn_gate.insts.bin",    64,  51728, 0x4345ec41u },
+    { "attn_gate.xclbin",       64,  70508, 0x7238977au },
+    { "attn_qkv.insts.bin",     64, 103440, 0x07547b84u },
+    { "attn_qkv.xclbin",        64,  70508, 0xda156100u },
+    { "ffn_down.insts.bin",     64,  32336, 0xee8be2f7u },
+    { "ffn_down.xclbin",        64,  70508, 0x918275e5u },
+    { "ffn_gate.insts.bin",     64, 116368, 0x4ea42bdfu },
+    { "ffn_gate.xclbin",        64,  70508, 0x82705402u },
 };
 
 #define B1_FINGERPRINT_COUNT (sizeof(b1_fingerprints)/sizeof(b1_fingerprints[0]))
