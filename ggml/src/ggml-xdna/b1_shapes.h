@@ -191,4 +191,52 @@ static inline size_t b1_fingerprint_bytes(const char * name, int64_t n) {
     return 0;
 }
 
+// Shared prefill fixtures (aot/b1shared): 512 and 256 in one hardware context per shape.
+//
+// ffn_down was recompiled for this route -- its xclbin is 71790 B where the standard one is 73070,
+// and both of its instruction streams differ, because the shared worker consumes a single output
+// tile and lets the DMA stream set the count (see shared_down in gemm_paper.py). The other three
+// shapes reuse the standard artifacts byte for byte, and are repeated here anyway: this table must
+// not accept the standard ffn_down pair, so the route needs its own complete set.
+struct b1_shared_fingerprint {
+    const char * name;
+    int64_t n;
+    size_t bytes;
+    uint32_t fnv1a;
+};
+
+static const struct b1_shared_fingerprint b1_shared_fingerprints[] = {
+    { "attn_gate.xclbin",    512,  73070, 0x8dc50e1bu },
+    { "attn_gate.insts.bin", 512,  51728, 0xb60e79a9u },
+    { "attn_qkv.xclbin",     512,  73070, 0xceb01d98u },
+    { "attn_qkv.insts.bin",  512, 145424, 0x073bdfbau },
+    { "ffn_down.xclbin",     512,  71790, 0xa4ca4ab5u },
+    { "ffn_down.insts.bin",  512,  32336, 0x7317d957u },
+    { "ffn_gate.xclbin",     512,  73070, 0xc38dbdbdu },
+    { "ffn_gate.insts.bin",  512, 163600, 0x49342e55u },
+    { "attn_gate.insts.bin", 256,  51728, 0x4b474735u },
+    { "attn_qkv.insts.bin",  256, 103440, 0x260394f0u },
+    { "ffn_down.insts.bin",  256,  32336, 0x4eac792fu },
+    { "ffn_gate.insts.bin",  256, 116368, 0xbe74e183u },
+};
+
+#define B1_SHARED_FINGERPRINT_COUNT (sizeof(b1_shared_fingerprints)/sizeof(b1_shared_fingerprints[0]))
+
+// true when THIS shared fixture, at THIS rung, has exactly these bytes
+static inline int b1_shared_fingerprint_matches(const char * name, size_t bytes, uint32_t fnv1a, int64_t n) {
+    if (name == NULL) {
+        return 0;
+    }
+    const char * base = b1_basename(name);
+    for (size_t i = 0; i < B1_SHARED_FINGERPRINT_COUNT; ++i) {
+        if (b1_shared_fingerprints[i].n == n &&
+            b1_shared_fingerprints[i].bytes == bytes &&
+            b1_shared_fingerprints[i].fnv1a == fnv1a &&
+            b1_name_matches(b1_shared_fingerprints[i].name, base)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 #endif // B1_SHAPES_H

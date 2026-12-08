@@ -40,6 +40,9 @@ struct engine {
     xrt::hw_context  context;
     xrt::kernel      kernel;
     std::vector<char> insts;
+    std::unique_ptr<xrt::bo> mid_bo_i;
+    uint32_t mid_words = 0;
+    bool mid_active = false;
     uint32_t         words = 0;
     size_t           a_bytes = 0;
     std::unique_ptr<xrt::bo> bo_i;
@@ -64,35 +67,40 @@ inline std::vector<char> slurp(const char * path) {
 }
 
 // Registers the xclbin and builds the kernel. Throws on a malformed artifact.
-inline engine * open(const char * xclbin_path, const char * insts_path) {
+inline engine * open(const char * xclbin_path, const char * insts_path, const char * mid_path = nullptr) {
     // verify both files against the pinned fingerprints BEFORE XRT is asked to trust them: an
     // artifact that is wrong here either fails late (an incomplete command) or not at all (a
     // plausible command computing the wrong product), and the second is the one that looks like a pass
-    auto verify = [](const char * path) {
+    auto verify = [mid_path](const char * path, int64_t n) {
         // separate "unknown artifact" from "wrong bytes": with one file name per rung, the hash is
         // the only thing that tells the right artifact from a plausible one
         if (!b1_fingerprint_named(path)) {
             throw std::runtime_error(std::string("artifact not pinned in the manifest: ") + path);
         }
         const auto bytes = slurp(path);
-        if (!b1_fingerprint_matches(path, bytes.size(), b1_fnv1a(bytes.data(), bytes.size()))) {
+        const auto hash = b1_fnv1a(bytes.data(), bytes.size());
+        if (mid_path ? !b1_shared_fingerprint_matches(path, bytes.size(), hash, n)
+                     : !b1_fingerprint_matches(path, bytes.size(), hash)) {
             throw std::runtime_error(std::string("artifact fingerprint mismatch: ") + path +
                                      " is " + std::to_string(bytes.size()) + " B");
         }
         return bytes;
         };
-    const auto xclbin_bytes = verify(xclbin_path);
+    const auto xclbin_bytes = verify(xclbin_path, B1_N);
 
     auto e = std::make_unique<engine>();
-    e->insts = verify(insts_path);
+    e->insts = verify(insts_path, B1_N);
+    const auto mid_insts = mid_path ? verify(mid_path, B1_N_MID) : std::vector<char>{};
+    if (mid_path && (mid_insts.empty() || mid_insts.size() % 4)) {
+        throw std::runtime_error("invalid shared N=256 instruction size");
+    }
     if (e->insts.size() % 4) {
         throw std::runtime_error("insts not word aligned");
     }
     e->words = static_cast<uint32_t>(e->insts.size() / 4);
-    (void) xclbin_bytes;   // verified above; xrt reads the file itself
 
     e->device = xrt::device(0);
-    auto xclbin = std::make_shared<xrt::xclbin>(std::string(xclbin_path));
+    auto xclbin = std::make_shared<xrt::xclbin>(xclbin_bytes);
     const xrt::uuid id = e->device.register_xclbin(*xclbin);
     e->context = xrt::hw_context(e->device, id, xrt::hw_context::access_mode::exclusive);
     e->kernel  = xrt::kernel(e->context, "MLIR_AIE");   // the name the pre-flight dump showed
@@ -103,8 +111,16 @@ inline engine * open(const char * xclbin_path, const char * insts_path) {
                                         xrt::bo::flags::cacheable, e->kernel.group_id(1));
     std::memcpy(e->bo_i->map<void *>(), e->insts.data(), e->insts.size());
     e->bo_i->sync(XCL_BO_SYNC_BO_TO_DEVICE);
+    if (mid_path) {
+        e->mid_bo_i = std::make_unique<xrt::bo>(e->device, mid_insts.size(),
+                                              xrt::bo::flags::cacheable, e->kernel.group_id(1));
+        std::memcpy(e->mid_bo_i->map<void *>(), mid_insts.data(), mid_insts.size());
+        e->mid_bo_i->sync(XCL_BO_SYNC_BO_TO_DEVICE);
+        e->mid_words = static_cast<uint32_t>(mid_insts.size() / 4);
+    }
     return e.release();
 }
+
 
 // uploads A once; repeated calls replace it
 inline void upload_weights(engine * e, const void * a, size_t bytes) {
@@ -159,7 +175,8 @@ inline double run(engine * e, xrt::bo & a, const void * b, size_t b_bytes,
     }
 
     const auto t0 = std::chrono::steady_clock::now();
-    auto handle = e->kernel(k_opcode, *e->bo_i, e->words, a, *e->bo_b, *e->bo_c);
+    auto & instructions = e->mid_active ? *e->mid_bo_i : *e->bo_i;
+    auto handle = e->kernel(k_opcode, instructions, e->mid_active ? e->mid_words : e->words, a, *e->bo_b, *e->bo_c);
     if (handle.wait() != ERT_CMD_STATE_COMPLETED) {
         throw std::runtime_error("B1 XRT dispatch did not complete successfully");
     }

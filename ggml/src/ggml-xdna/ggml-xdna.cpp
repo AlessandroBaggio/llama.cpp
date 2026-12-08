@@ -5130,17 +5130,16 @@ static enum ggml_status ggml_backend_xdna_b1_dispatch(
     static std::mutex b1_mutex;
     std::lock_guard<std::mutex> lock(b1_mutex);
 
-    // one engine per artifact tag, opened on the first node that needs it
+    const bool shared = ggml_xdna_b1_shared_enabled();
+    const int64_t engine_n = shared ? B1_N : artifact_n;
     static std::map<std::string, std::unique_ptr<b1::engine, void (*)(b1::engine *)>> b1_engines;
-    // two artifact sets now exist per shape, so the key carries the batch: a cache keyed on the
-    // tag alone would run an N=64 graph with N=512 instructions, silently
-    const std::string engine_key = std::string(route.tag) + "@" + std::to_string(artifact_n);
+    const std::string engine_key = std::string(route.tag) + (shared ? "@shared" : "@" + std::to_string(engine_n));
     auto it = b1_engines.find(engine_key);
     if (it == b1_engines.end()) {
         // one directory per rung: the same file name exists in each, and only the hash tells
         // them apart (attn_gate.insts.bin is 51728 B at both 256 and 512)
-        const char * dir_env = artifact_n == B1_N     ? "GGML_XDNA_B1_DIR"
-                             : artifact_n == B1_N_MID ? "GGML_XDNA_B1_DIR256"
+        const char * dir_env = engine_n == B1_N     ? "GGML_XDNA_B1_DIR"
+                             : engine_n == B1_N_MID ? "GGML_XDNA_B1_DIR256"
                              :                          "GGML_XDNA_B1_DIR64";
         const char * dir = std::getenv(dir_env);
         if (dir == nullptr || dir[0] == '\0') {
@@ -5152,18 +5151,27 @@ static enum ggml_status ggml_backend_xdna_b1_dispatch(
         }
         const std::string base = dir;
         try {
+            std::string mid_path;
+            if (shared) {
+                const char * mid_dir = std::getenv("GGML_XDNA_B1_DIR256");
+                if (!mid_dir || !*mid_dir) throw std::runtime_error("shared B1 needs GGML_XDNA_B1_DIR256");
+                mid_path = std::string(mid_dir) + "/" + route.tag + ".insts.bin";
+            }
             auto * raw = b1::open((base + "/" + route.tag + ".xclbin").c_str(),
-                                  (base + "/" + route.tag + ".insts.bin").c_str());
+                                  (base + "/" + route.tag + ".insts.bin").c_str(),
+                                  shared ? mid_path.c_str() : nullptr);
             it = b1_engines.emplace(
                 engine_key,
                 std::unique_ptr<b1::engine, void (*)(b1::engine *)>(raw, b1::close)).first;
-            std::fprintf(stderr, "ggml_xdna: B1 opened %s (N=%lld)\n", route.tag, (long long) artifact_n);
+            std::fprintf(stderr, "ggml_xdna: B1 opened %s (N=%lld%s)\n", route.tag,
+                         (long long) engine_n, shared ? ", shared with N=256" : "");
         } catch (const std::exception & ex) {
             std::fprintf(stderr, "ggml_xdna: B1 open failed for %s: %s\n", route.tag, ex.what());
             return GGML_STATUS_FAILED;
         }
     }
     b1::engine * e = it->second.get();
+    e->mid_active = shared && artifact_n == B1_N_MID;
 
     const struct ggml_tensor * w = node->src[0];
     const struct ggml_tensor * a = node->src[1];

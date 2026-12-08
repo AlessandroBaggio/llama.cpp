@@ -64,7 +64,14 @@ struct ggml_xdna_b1_route {
     bool act_f32;        // activations arrive as F32 and must be converted per call
 };
 
+static inline bool ggml_xdna_b1_shared_enabled() {
+    const char * value = std::getenv("GGML_XDNA_B1_SHARED_512_256");
+    return value != nullptr && value[0] == '1' && value[1] == '\0';
+}
 static inline int64_t ggml_xdna_b1_artifact_n(int64_t n) {
+    if (ggml_xdna_b1_shared_enabled()) {
+        return n == B1_N || n == B1_N_MID ? n : 0;
+    }
     // the "off" arm of the A/B: without it the ladder would make the padding gain unmeasurable
     // with the same invocation it was measured with, since the gate now always accepts the tail
     const char * nopad = std::getenv("GGML_XDNA_B1_NOPAD");
@@ -158,7 +165,7 @@ static inline const char * ggml_xdna_b1_refusal(const ggml_tensor * op) {
         op->ne[2] != 1 || op->ne[3] != 1)       return "extra batch dimensions";
     if (op->ne[0] != w->ne[1])                  return "output rows != weight rows";
     if (b1_route_tag(w->ne[1], w->ne[0], ggml_xdna_b1_artifact_n(op->ne[1])) == NULL)
-                                                return "shape or batch not in the table (N must be 64 or 512)";
+                                                return "shape or batch not in the table (N must be 64/128/256/512)";
     if (a->ne[1] != op->ne[1])                  return "activation N != output N";
     return NULL;
 }
