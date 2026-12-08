@@ -248,19 +248,19 @@ static const struct b1_shared_fingerprint b1_shared_fingerprints[] = {
 #define B1_SHARED_FINGERPRINT_COUNT (sizeof(b1_shared_fingerprints)/sizeof(b1_shared_fingerprints[0]))
 
 static const struct b1_shared_fingerprint b1_shared_128_fingerprints[] = {
-    { "attn_qkv.xclbin", 512, 72814, 0xb4e7be7fu },
+    { "attn_qkv.xclbin", 512, 72814, 0xa7e9343du },
     { "attn_qkv.insts.bin", 512, 51728, 0x4d6886e9u },
     { "attn_qkv.insts.bin", 256, 51728, 0xd5d53629u },
     { "attn_qkv.insts.bin", 128, 51728, 0x495b16cdu },
-    { "attn_gate.xclbin", 512, 72814, 0xdff6c781u },
+    { "attn_gate.xclbin", 512, 72814, 0x042c2734u },
     { "attn_gate.insts.bin", 512, 25872, 0x23a09dd5u },
     { "attn_gate.insts.bin", 256, 25872, 0x99246445u },
     { "attn_gate.insts.bin", 128, 25872, 0x5b8afb09u },
-    { "ffn_down.xclbin", 512, 73070, 0x8ea9c241u },
+    { "ffn_down.xclbin", 512, 73070, 0xac811a65u },
     { "ffn_down.insts.bin", 512, 32336, 0x7317d957u },
     { "ffn_down.insts.bin", 256, 32336, 0x4eac792fu },
     { "ffn_down.insts.bin", 128, 32336, 0xa26ce8ebu },
-    { "ffn_gate.xclbin", 512, 72814, 0x0ab115f3u },
+    { "ffn_gate.xclbin", 512, 72814, 0x62418c0fu },
     { "ffn_gate.insts.bin", 512, 129040, 0x0c97f3c7u },
     { "ffn_gate.insts.bin", 256, 81808, 0xb129c4e7u },
     { "ffn_gate.insts.bin", 128, 58192, 0x9d25c913u },
