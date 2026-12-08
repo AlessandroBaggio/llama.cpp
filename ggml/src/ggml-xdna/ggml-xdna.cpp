@@ -5120,6 +5120,8 @@ static int b1_census_eligible(const struct ggml_tensor * const * nodes, int n_no
 static enum ggml_status ggml_backend_xdna_b1_dispatch(
         ggml_backend_t backend, struct ggml_tensor * node) {
     auto * ctx = static_cast<ggml_backend_xdna_backend_context *>(backend->context);
+    const int64_t artifact_n = ggml_xdna_b1_artifact_n(node->ne[1]);
+    const bool padded = artifact_n != node->ne[1];
     ggml_xdna_b1_route route{ nullptr, false };
     if (!ggml_xdna_b1_route_of(node, &route)) {
         return GGML_STATUS_FAILED;   // the gate and the dispatcher disagreed: refuse, never guess
@@ -5132,15 +5134,19 @@ static enum ggml_status ggml_backend_xdna_b1_dispatch(
     static std::map<std::string, std::unique_ptr<b1::engine, void (*)(b1::engine *)>> b1_engines;
     // two artifact sets now exist per shape, so the key carries the batch: a cache keyed on the
     // tag alone would run an N=64 graph with N=512 instructions, silently
-    const std::string engine_key = std::string(route.tag) + "@" + std::to_string(node->ne[1]);
+    const std::string engine_key = std::string(route.tag) + "@" + std::to_string(artifact_n);
     auto it = b1_engines.find(engine_key);
     if (it == b1_engines.end()) {
-        const bool prefill_set = node->ne[1] == B1_N;
-        const char * dir = std::getenv(prefill_set ? "GGML_XDNA_B1_DIR" : "GGML_XDNA_B1_DIR64");
+        // one directory per rung: the same file name exists in each, and only the hash tells
+        // them apart (attn_gate.insts.bin is 51728 B at both 256 and 512)
+        const char * dir_env = artifact_n == B1_N     ? "GGML_XDNA_B1_DIR"
+                             : artifact_n == B1_N_MID ? "GGML_XDNA_B1_DIR256"
+                             :                          "GGML_XDNA_B1_DIR64";
+        const char * dir = std::getenv(dir_env);
         if (dir == nullptr || dir[0] == '\0') {
             std::fprintf(stderr,
                          "ggml_xdna: B1 needs %s for N=%lld\n",
-                         prefill_set ? "GGML_XDNA_B1_DIR" : "GGML_XDNA_B1_DIR64",
+                         dir_env,
                          (long long) node->ne[1]);
             return GGML_STATUS_FAILED;
         }
@@ -5151,7 +5157,7 @@ static enum ggml_status ggml_backend_xdna_b1_dispatch(
             it = b1_engines.emplace(
                 engine_key,
                 std::unique_ptr<b1::engine, void (*)(b1::engine *)>(raw, b1::close)).first;
-            std::fprintf(stderr, "ggml_xdna: B1 opened %s (N=%lld)\n", route.tag, (long long) node->ne[1]);
+            std::fprintf(stderr, "ggml_xdna: B1 opened %s (N=%lld)\n", route.tag, (long long) artifact_n);
         } catch (const std::exception & ex) {
             std::fprintf(stderr, "ggml_xdna: B1 open failed for %s: %s\n", route.tag, ex.what());
             return GGML_STATUS_FAILED;
@@ -5233,13 +5239,17 @@ static enum ggml_status ggml_backend_xdna_b1_dispatch(
     // activations: bf16 as-is, or f32 converted per call
     std::vector<uint16_t> act_bf16;
     const void * act = a->data;
-    if (route.act_f32) {
+    if (route.act_f32 || padded) {
         const auto start = std::chrono::steady_clock::now();
-        const size_t count = static_cast<size_t>(n) * static_cast<size_t>(k);
-        act_bf16.resize(count);
-        const auto * src = static_cast<const float *>(a->data);
-        for (size_t i = 0; i < count; ++i) {
-            act_bf16[i] = ggml_xdna_b1_f32_to_bf16(src[i]);
+        const size_t count = static_cast<size_t>(n) * k;
+        act_bf16.resize(static_cast<size_t>(artifact_n) * k);
+        if (route.act_f32) {
+            const auto * src = static_cast<const float *>(a->data);
+            for (size_t i = 0; i < count; ++i) {
+                act_bf16[i] = ggml_xdna_b1_f32_to_bf16(src[i]);
+            }
+        } else {
+            std::memcpy(act_bf16.data(), a->data, count * sizeof(uint16_t));
         }
         act = act_bf16.data();
         ctx->b1_activation_ms += std::chrono::duration<double, std::milli>(
@@ -5249,9 +5259,16 @@ static enum ggml_status ggml_backend_xdna_b1_dispatch(
     try {
         b1_register_census();
         b1::transfer_times times;
-        ctx->b1_submit_wait_ms += b1::run(e, *wb->second, act, static_cast<size_t>(n) * static_cast<size_t>(k) * 2,
-                static_cast<float *>(node->data),
-                static_cast<size_t>(m) * static_cast<size_t>(n) * sizeof(float), &times);
+        std::vector<float> padded_c(padded ? static_cast<size_t>(artifact_n) * m : 0);
+        ctx->b1_submit_wait_ms += b1::run(e, *wb->second, act, static_cast<size_t>(artifact_n) * k * sizeof(uint16_t),
+                padded ? padded_c.data() : static_cast<float *>(node->data),
+                static_cast<size_t>(m) * artifact_n * sizeof(float), &times);
+        if (padded) {
+            std::memcpy(node->data, padded_c.data(), static_cast<size_t>(m) * n * sizeof(float));
+            if (std::getenv("GGML_XDNA_B1_WHY") != nullptr) {
+                std::fprintf(stderr, "XDNA_B1_PAD %s %lld->%lld\n", w->name, (long long) n, (long long) artifact_n);
+            }
+        }
         ctx->b1_input_ms += times.input_ms;
         // Diagnostic: substitute a CPU matmul without changing placement or the rest of the graph.
         if (const char * replay_mode = std::getenv("GGML_XDNA_B1_CPU_REPLAY")) {

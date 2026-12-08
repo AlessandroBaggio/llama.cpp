@@ -33,8 +33,12 @@ static const struct b1_shape b1_shapes[] = {
 
 // N is compiled into every instruction stream: only the batches we have artifacts for.
 // 512 for the prefill set; 64 is the smallest the tile geometry can express (n = 16 x 4 columns,
-// and n must be a multiple of 4*t for a bf16 mmul). Anything else falls through to the CPU.
+// and n must be a multiple of 4*t for a bf16 mmul). 256 sits between them so that a prompt tail
+// between 105 and 256 rows does not have to be padded up to 512 to be accepted: every rung only
+// pays for itself above 0.41 * its own N (2.8 us/row here against 6.8 us/row on the CPU).
+// Anything else falls through to the CPU.
 #define B1_N 512
+#define B1_N_MID 256
 #define B1_N_MIN 64
 
 // the tile geometry, for the K multiple check
@@ -44,7 +48,7 @@ static const struct b1_shape b1_shapes[] = {
 // batch. dtypes and contiguity are checked by each caller against its own types,
 // because the runner has none.
 static inline const char * b1_route_tag(int64_t m, int64_t k, int64_t n) {
-    if (n != B1_N && n != B1_N_MIN) {
+    if (n != B1_N && n != B1_N_MID && n != B1_N_MIN) {
         return 0;
     }
     if (k % B1_K_ALIGN != 0) {
@@ -70,21 +74,37 @@ static inline const char * b1_route_tag(int64_t m, int64_t k, int64_t n) {
 // that produces an incomplete command fails loudly (exercised); one that completes while computing
 // the wrong product would report success and return garbage. That is the failure this campaign has
 // paid for most often -- the one that looks like a pass.
+//
+// Keyed by (name, N), not by name alone: the same file name exists for each rung, and the byte
+// count does not tell them apart -- attn_gate.insts.bin is 51728 B at both 256 and 512, and the
+// xclbin is 73070 B at every shape and every rung. Two artifacts of the same name differ by as
+// little as 86 bytes, so only the hash distinguishes "the right file" from "a plausible one".
 struct b1_artifact_fingerprint {
     const char * name;
+    int64_t n;            // the batch this artifact was compiled for
     size_t bytes;
     uint32_t fnv1a;
 };
 
 static const struct b1_artifact_fingerprint b1_fingerprints[] = {
-    { "attn_gate.insts.bin",    51728, 0xb60e79a9u },
-    { "attn_gate.xclbin",       73070, 0x8dc50e1bu },
-    { "attn_qkv.insts.bin",    145424, 0x073bdfbau },
-    { "attn_qkv.xclbin",        73070, 0xceb01d98u },
-    { "ffn_down.insts.bin",     32336, 0x35314527u },
-    { "ffn_down.xclbin",        73070, 0x0955fa57u },
-    { "ffn_gate.insts.bin",    163600, 0x49342e55u },
-    { "ffn_gate.xclbin",        73070, 0xc38dbdbdu },
+    // N = 512, the prefill rung, in aot/b1/
+    { "attn_gate.insts.bin",   512,  51728, 0xb60e79a9u },
+    { "attn_gate.xclbin",      512,  73070, 0x8dc50e1bu },
+    { "attn_qkv.insts.bin",    512, 145424, 0x073bdfbau },
+    { "attn_qkv.xclbin",       512,  73070, 0xceb01d98u },
+    { "ffn_down.insts.bin",    512,  32336, 0x35314527u },
+    { "ffn_down.xclbin",       512,  73070, 0x0955fa57u },
+    { "ffn_gate.insts.bin",    512, 163600, 0x49342e55u },
+    { "ffn_gate.xclbin",       512,  73070, 0xc38dbdbdu },
+    // N = 256, in aot/b1n256/
+    { "attn_gate.insts.bin",   256,  51728, 0x4b474735u },
+    { "attn_gate.xclbin",      256,  73070, 0x862395c3u },
+    { "attn_qkv.insts.bin",    256, 103440, 0x260394f0u },
+    { "attn_qkv.xclbin",       256,  73070, 0x492f576bu },
+    { "ffn_down.insts.bin",    256,  32336, 0xeae07c63u },
+    { "ffn_down.xclbin",       256,  73070, 0x13c0b879u },
+    { "ffn_gate.insts.bin",    256, 116368, 0xbe74e183u },
+    { "ffn_gate.xclbin",       256,  73070, 0x3ed83210u },
 };
 
 #define B1_FINGERPRINT_COUNT (sizeof(b1_fingerprints)/sizeof(b1_fingerprints[0]))
@@ -99,25 +119,65 @@ static inline uint32_t b1_fnv1a(const void * data, size_t bytes) {
     return h;
 }
 
-// returns the fingerprint for a file name, or NULL when the name is not pinned
-static inline const struct b1_artifact_fingerprint * b1_fingerprint_of(const char * name) {
-    if (name == NULL) {
-        return NULL;
-    }
+// the basename, so that a path from any directory compares against the pinned names
+static inline const char * b1_basename(const char * name) {
     const char * base = name;
     for (const char * p = name; *p != '\0'; ++p) {
         if (*p == '/' || *p == '\\') {
             base = p + 1;
         }
     }
+    return base;
+}
+
+static inline int b1_name_matches(const char * a, const char * b) {
+    while (*a != '\0' && *a == *b) { ++a; ++b; }
+    return *a == '\0' && *b == '\0';
+}
+
+// is this file name pinned for any rung at all? separates "unknown artifact" from "wrong bytes"
+static inline int b1_fingerprint_named(const char * name) {
+    if (name == NULL) {
+        return 0;
+    }
+    const char * base = b1_basename(name);
     for (size_t i = 0; i < B1_FINGERPRINT_COUNT; ++i) {
-        const char * a = b1_fingerprints[i].name;
-        const char * b = base;
-        while (*a != '\0' && *a == *b) { ++a; ++b; }
-        if (*a == '\0' && *b == '\0') {
-            return &b1_fingerprints[i];
+        if (b1_name_matches(b1_fingerprints[i].name, base)) {
+            return 1;
         }
     }
-    return NULL;
+    return 0;
 }
+
+// true when some pinned rung of this name has exactly these bytes. The caller does not know which
+// N it opened (the engine cache does, the file does not), so the hash decides, not a lookup key.
+static inline int b1_fingerprint_matches(const char * name, size_t bytes, uint32_t fnv1a) {
+    if (name == NULL) {
+        return 0;
+    }
+    const char * base = b1_basename(name);
+    for (size_t i = 0; i < B1_FINGERPRINT_COUNT; ++i) {
+        if (b1_name_matches(b1_fingerprints[i].name, base) &&
+            b1_fingerprints[i].bytes == bytes &&
+            b1_fingerprints[i].fnv1a == fnv1a) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// the pinned size for a name at a given rung, or 0 when that pair is not pinned
+static inline size_t b1_fingerprint_bytes(const char * name, int64_t n) {
+    if (name == NULL) {
+        return 0;
+    }
+    const char * base = b1_basename(name);
+    for (size_t i = 0; i < B1_FINGERPRINT_COUNT; ++i) {
+        if (b1_fingerprints[i].n == n && b1_name_matches(b1_fingerprints[i].name, base)) {
+            return b1_fingerprints[i].bytes;
+        }
+    }
+    return 0;
+}
+
 #endif // B1_SHAPES_H

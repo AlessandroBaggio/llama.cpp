@@ -20,6 +20,8 @@
 #include <fstream>
 #include <memory>
 #include <stdexcept>
+
+#include "b1_shapes.h"
 #include <string>
 #include <vector>
 
@@ -67,25 +69,18 @@ inline engine * open(const char * xclbin_path, const char * insts_path) {
     // artifact that is wrong here either fails late (an incomplete command) or not at all (a
     // plausible command computing the wrong product), and the second is the one that looks like a pass
     auto verify = [](const char * path) {
-        const auto * fp = b1_fingerprint_of(path);
-        if (fp == nullptr) {
+        // separate "unknown artifact" from "wrong bytes": with one file name per rung, the hash is
+        // the only thing that tells the right artifact from a plausible one
+        if (!b1_fingerprint_named(path)) {
             throw std::runtime_error(std::string("artifact not pinned in the manifest: ") + path);
         }
         const auto bytes = slurp(path);
-        if (bytes.size() != fp->bytes) {
-            throw std::runtime_error(std::string("artifact size mismatch: ") + path +
-                                     " is " + std::to_string(bytes.size()) + " B, pinned " +
-                                     std::to_string(fp->bytes));
-        }
-        const uint32_t h = b1_fnv1a(bytes.data(), bytes.size());
-        if (h != fp->fnv1a) {
-            char buf[160];
-            std::snprintf(buf, sizeof(buf), "artifact hash mismatch: %s fnv1a 0x%08x, pinned 0x%08x",
-                          path, h, fp->fnv1a);
-            throw std::runtime_error(buf);
+        if (!b1_fingerprint_matches(path, bytes.size(), b1_fnv1a(bytes.data(), bytes.size()))) {
+            throw std::runtime_error(std::string("artifact fingerprint mismatch: ") + path +
+                                     " is " + std::to_string(bytes.size()) + " B");
         }
         return bytes;
-    };
+        };
     const auto xclbin_bytes = verify(xclbin_path);
 
     auto e = std::make_unique<engine>();
