@@ -70,10 +70,15 @@ static inline bool ggml_xdna_b1_shared_enabled() {
     return value != nullptr && value[0] == '1' && value[1] == '\0';
 }
 static inline int64_t ggml_xdna_b1_artifact_n(int64_t n) {
+    // 128 is not free: a graph that also has 512 chunks needs a second engine per shape, i.e.
+    // eight contexts, and the device refuses the sixth (measured: a 585-token prompt aborted at
+    // llama_decode ret=-3). So it is opt-in, for runs that keep every ubatch at or below 128.
+    const char * rung128 = std::getenv("GGML_XDNA_B1_RUNG128");
+    const bool want128 = rung128 != nullptr && rung128[0] == '1';
     if (ggml_xdna_b1_shared_enabled()) {
-        // 512 and 256 are the two streams the shared engine has always carried; 128 joins them
-        // when a third stream is configured, and is refused (0) otherwise
-        return n == B1_N || n == B1_N_MID || n == B1_N_LOW ? n : 0;
+        // 512 and 256 are the two streams the shared engine carries. 128 would need a third
+        // stream from an image the shared kernel does not serve, so it stays out unless asked.
+        return n == B1_N || n == B1_N_MID || (want128 && n == B1_N_LOW) ? n : 0;
     }
     // the "off" arm of the A/B: without it the ladder would make the padding gain unmeasurable
     // with the same invocation it was measured with, since the gate now always accepts the tail
@@ -86,11 +91,6 @@ static inline int64_t ggml_xdna_b1_artifact_n(int64_t n) {
     // Below it the node is better left to the CPU, which happens by returning n unchanged -- no
     // rung equals it, so the gate refuses and the CPU runs the real rows instead of the padded ones.
     static const int64_t rungs[] = { B1_N_MIN, B1_N_LOW, B1_N_MID, B1_N };
-    // 128 is not free: a graph that also has 512 chunks needs a second engine per shape, i.e.
-    // eight contexts, and the device refuses the sixth (measured: a 585-token prompt aborted at
-    // llama_decode ret=-3). So it is opt-in, for runs that keep every ubatch at or below 128.
-    const char * rung128 = std::getenv("GGML_XDNA_B1_RUNG128");
-    const bool want128 = rung128 != nullptr && rung128[0] == '1';
     for (size_t i = 0; i < sizeof(rungs)/sizeof(rungs[0]); ++i) {
         if (rungs[i] == B1_N_LOW && !want128) {
             continue;
