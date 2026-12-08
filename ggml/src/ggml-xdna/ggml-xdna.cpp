@@ -5131,6 +5131,7 @@ static enum ggml_status ggml_backend_xdna_b1_dispatch(
     std::lock_guard<std::mutex> lock(b1_mutex);
 
     const bool shared = ggml_xdna_b1_shared_enabled();
+    const bool shared128 = shared && ggml_xdna_b1_rung128_enabled();
     const int64_t engine_n = shared ? B1_N : artifact_n;
     static std::map<std::string, std::unique_ptr<b1::engine, void (*)(b1::engine *)>> b1_engines;
     const std::string engine_key = std::string(route.tag) + (shared ? "@shared" : "@" + std::to_string(engine_n));
@@ -5158,9 +5159,16 @@ static enum ggml_status ggml_backend_xdna_b1_dispatch(
                 if (!mid_dir || !*mid_dir) throw std::runtime_error("shared B1 needs GGML_XDNA_B1_DIR256");
                 mid_path = std::string(mid_dir) + "/" + route.tag + ".insts.bin";
             }
+            std::string low_path;
+            if (shared128) {
+                const char * low_dir = std::getenv("GGML_XDNA_B1_DIR128");
+                if (!low_dir || !*low_dir) throw std::runtime_error("shared N=128 needs GGML_XDNA_B1_DIR128");
+                low_path = std::string(low_dir) + "/" + route.tag + ".insts.bin";
+            }
             auto * raw = b1::open((base + "/" + route.tag + ".xclbin").c_str(),
                                   (base + "/" + route.tag + ".insts.bin").c_str(),
-                                  shared ? mid_path.c_str() : nullptr);
+                                  shared ? mid_path.c_str() : nullptr,
+                                  shared128 ? low_path.c_str() : nullptr);
             it = b1_engines.emplace(
                 engine_key,
                 std::unique_ptr<b1::engine, void (*)(b1::engine *)>(raw, b1::close)).first;
@@ -5173,6 +5181,7 @@ static enum ggml_status ggml_backend_xdna_b1_dispatch(
     }
     b1::engine * e = it->second.get();
     e->mid_active = shared && artifact_n == B1_N_MID;
+    e->low_active = shared128 && artifact_n == B1_N_LOW;
 
     const struct ggml_tensor * w = node->src[0];
     const struct ggml_tensor * a = node->src[1];

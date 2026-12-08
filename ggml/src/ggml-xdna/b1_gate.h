@@ -69,15 +69,15 @@ static inline bool ggml_xdna_b1_shared_enabled() {
     const char * value = std::getenv("GGML_XDNA_B1_SHARED_512_256");
     return value != nullptr && value[0] == '1' && value[1] == '\0';
 }
+static inline bool ggml_xdna_b1_rung128_enabled() {
+    const char * value = std::getenv("GGML_XDNA_B1_RUNG128");
+    return value != nullptr && value[0] == '1' && value[1] == '\0';
+}
+
 static inline int64_t ggml_xdna_b1_artifact_n(int64_t n) {
-    // 128 is not free: a graph that also has 512 chunks needs a second engine per shape, i.e.
-    // eight contexts, and the device refuses the sixth (measured: a 585-token prompt aborted at
-    // llama_decode ret=-3). So it is opt-in, for runs that keep every ubatch at or below 128.
-    const char * rung128 = std::getenv("GGML_XDNA_B1_RUNG128");
-    const bool want128 = rung128 != nullptr && rung128[0] == '1';
+    const bool want128 = ggml_xdna_b1_rung128_enabled();
     if (ggml_xdna_b1_shared_enabled()) {
-        // 512 and 256 are the two streams the shared engine carries. 128 would need a third
-        // stream from an image the shared kernel does not serve, so it stays out unless asked.
+        // The 128 rung requires a validated three-stream fixture, not a second context.
         return n == B1_N || n == B1_N_MID || (want128 && n == B1_N_LOW) ? n : 0;
     }
     // the "off" arm of the A/B: without it the ladder would make the padding gain unmeasurable

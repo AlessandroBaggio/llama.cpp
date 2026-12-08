@@ -239,22 +239,52 @@ static const struct b1_shared_fingerprint b1_shared_fingerprints[] = {
     { "attn_qkv.insts.bin",  256, 103440, 0x260394f0u },
     { "ffn_down.insts.bin",  256,  32336, 0x4eac792fu },
     { "ffn_gate.insts.bin",  256, 116368, 0xbe74e183u },
+    { "ffn_gate.xclbin",     512,  72814, 0x0ab115f3u }, // m64
+    { "ffn_gate.insts.bin",  512, 129040, 0x0c97f3c7u }, // m64
+    { "ffn_gate.insts.bin",  256,  81808, 0xb129c4e7u }, // m64
 
 };
 
 #define B1_SHARED_FINGERPRINT_COUNT (sizeof(b1_shared_fingerprints)/sizeof(b1_shared_fingerprints[0]))
 
+static const struct b1_shared_fingerprint b1_shared_128_fingerprints[] = {
+    { "attn_qkv.xclbin", 512, 72814, 0xb4e7be7fu },
+    { "attn_qkv.insts.bin", 512, 51728, 0x4d6886e9u },
+    { "attn_qkv.insts.bin", 256, 51728, 0xd5d53629u },
+    { "attn_qkv.insts.bin", 128, 51728, 0x495b16cdu },
+    { "attn_gate.xclbin", 512, 72814, 0xdff6c781u },
+    { "attn_gate.insts.bin", 512, 25872, 0x23a09dd5u },
+    { "attn_gate.insts.bin", 256, 25872, 0x99246445u },
+    { "attn_gate.insts.bin", 128, 25872, 0x5b8afb09u },
+    { "ffn_down.xclbin", 512, 73070, 0x8ea9c241u },
+    { "ffn_down.insts.bin", 512, 32336, 0x7317d957u },
+    { "ffn_down.insts.bin", 256, 32336, 0x4eac792fu },
+    { "ffn_down.insts.bin", 128, 32336, 0xa26ce8ebu },
+    { "ffn_gate.xclbin", 512, 72814, 0x0ab115f3u },
+    { "ffn_gate.insts.bin", 512, 129040, 0x0c97f3c7u },
+    { "ffn_gate.insts.bin", 256, 81808, 0xb129c4e7u },
+    { "ffn_gate.insts.bin", 128, 58192, 0x9d25c913u },
+};
+
 // true when THIS shared fixture, at THIS rung, has exactly these bytes
-static inline int b1_shared_fingerprint_matches(const char * name, size_t bytes, uint32_t fnv1a, int64_t n) {
+static const struct b1_shared_fingerprint b1_shared_down_pair_fingerprints[] = {
+    { "ffn_down.xclbin", 512, 73070, 0x595a910du },
+    { "ffn_down.insts.bin", 512, 32336, 0x236b52e7u },
+    { "ffn_down.insts.bin", 256, 32336, 0x9f4d2fcfu },
+    { "ffn_down.insts.bin", 128, 32336, 0x9eb5cfebu },
+};
+static inline int b1_shared_fingerprint_matches(const char * name, size_t bytes, uint32_t fnv1a, int64_t n, int with_128, int paired_down) {
     if (name == NULL) {
         return 0;
     }
     const char * base = b1_basename(name);
-    for (size_t i = 0; i < B1_SHARED_FINGERPRINT_COUNT; ++i) {
-        if (b1_shared_fingerprints[i].n == n &&
-            b1_shared_fingerprints[i].bytes == bytes &&
-            b1_shared_fingerprints[i].fnv1a == fnv1a &&
-            b1_name_matches(b1_shared_fingerprints[i].name, base)) {
+    const struct b1_shared_fingerprint * table = paired_down ? b1_shared_down_pair_fingerprints
+        : with_128 ? b1_shared_128_fingerprints : b1_shared_fingerprints;
+    const size_t count = paired_down ? sizeof(b1_shared_down_pair_fingerprints) / sizeof(*table)
+        : with_128 ? sizeof(b1_shared_128_fingerprints) / sizeof(*table) : B1_SHARED_FINGERPRINT_COUNT;
+    for (size_t i = 0; i < count; ++i) {
+        if (table[i].n == n && table[i].bytes == bytes && table[i].fnv1a == fnv1a &&
+            b1_name_matches(table[i].name, base)) {
             return 1;
         }
     }

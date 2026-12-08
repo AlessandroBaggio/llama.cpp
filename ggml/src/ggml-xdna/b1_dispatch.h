@@ -43,6 +43,9 @@ struct engine {
     std::unique_ptr<xrt::bo> mid_bo_i;
     uint32_t mid_words = 0;
     bool mid_active = false;
+    std::unique_ptr<xrt::bo> low_bo_i;
+    uint32_t low_words = 0;
+    bool low_active = false;
     uint32_t         words = 0;
     size_t           a_bytes = 0;
     std::unique_ptr<xrt::bo> bo_i;
@@ -67,11 +70,12 @@ inline std::vector<char> slurp(const char * path) {
 }
 
 // Registers the xclbin and builds the kernel. Throws on a malformed artifact.
-inline engine * open(const char * xclbin_path, const char * insts_path, const char * mid_path = nullptr) {
+inline engine * open(const char * xclbin_path, const char * insts_path, const char * mid_path = nullptr, const char * low_path = nullptr) {
     // verify both files against the pinned fingerprints BEFORE XRT is asked to trust them: an
     // artifact that is wrong here either fails late (an incomplete command) or not at all (a
     // plausible command computing the wrong product), and the second is the one that looks like a pass
-    auto verify = [mid_path](const char * path, int64_t n) {
+    bool paired_down = false;
+    auto verify = [mid_path, low_path, &paired_down](const char * path, int64_t n, bool image = false) {
         // separate "unknown artifact" from "wrong bytes": with one file name per rung, the hash is
         // the only thing that tells the right artifact from a plausible one
         if (!b1_fingerprint_named(path)) {
@@ -79,18 +83,33 @@ inline engine * open(const char * xclbin_path, const char * insts_path, const ch
         }
         const auto bytes = slurp(path);
         const auto hash = b1_fnv1a(bytes.data(), bytes.size());
-        if (mid_path ? !b1_shared_fingerprint_matches(path, bytes.size(), hash, n)
+        if (image && low_path) {
+            // Select the stream family from the pinned image, not the stream size (which is identical).
+            paired_down = b1_shared_fingerprint_matches(path, bytes.size(), hash, n, true, true);
+        }
+        if (mid_path ? !b1_shared_fingerprint_matches(path, bytes.size(), hash, n, low_path != nullptr, paired_down)
                      : !b1_fingerprint_matches(path, bytes.size(), hash)) {
             throw std::runtime_error(std::string("artifact fingerprint mismatch: ") + path +
                                      " is " + std::to_string(bytes.size()) + " B");
         }
         return bytes;
         };
-    const auto xclbin_bytes = verify(xclbin_path, B1_N);
+    const auto xclbin_bytes = verify(xclbin_path, B1_N, true);
 
     auto e = std::make_unique<engine>();
     e->insts = verify(insts_path, B1_N);
     const auto mid_insts = mid_path ? verify(mid_path, B1_N_MID) : std::vector<char>{};
+    const auto low_insts = low_path ? verify(low_path, B1_N_LOW) : std::vector<char>{};
+    if (low_path && (!mid_path || low_insts.empty() || low_insts.size() % 4)) {
+        throw std::runtime_error("invalid shared N=128 instruction stream");
+    }
+    if (mid_path && b1_name_matches("ffn_gate.xclbin", b1_basename(xclbin_path))) {
+        // Both geometries are pinned, but their instruction streams are not interchangeable.
+        const bool m64 = xclbin_bytes.size() == 72814;
+        if ((e->insts.size() == 129040) != m64 || (mid_insts.size() == 81808) != m64) {
+            throw std::runtime_error("mixed ffn_gate shared artifact geometries");
+        }
+    }
     if (mid_path && (mid_insts.empty() || mid_insts.size() % 4)) {
         throw std::runtime_error("invalid shared N=256 instruction size");
     }
@@ -117,6 +136,13 @@ inline engine * open(const char * xclbin_path, const char * insts_path, const ch
         std::memcpy(e->mid_bo_i->map<void *>(), mid_insts.data(), mid_insts.size());
         e->mid_bo_i->sync(XCL_BO_SYNC_BO_TO_DEVICE);
         e->mid_words = static_cast<uint32_t>(mid_insts.size() / 4);
+    }
+    if (low_path) {
+        e->low_bo_i = std::make_unique<xrt::bo>(e->device, low_insts.size(),
+                                              xrt::bo::flags::cacheable, e->kernel.group_id(1));
+        std::memcpy(e->low_bo_i->map<void *>(), low_insts.data(), low_insts.size());
+        e->low_bo_i->sync(XCL_BO_SYNC_BO_TO_DEVICE);
+        e->low_words = static_cast<uint32_t>(low_insts.size() / 4);
     }
     return e.release();
 }
@@ -175,8 +201,9 @@ inline double run(engine * e, xrt::bo & a, const void * b, size_t b_bytes,
     }
 
     const auto t0 = std::chrono::steady_clock::now();
-    auto & instructions = e->mid_active ? *e->mid_bo_i : *e->bo_i;
-    auto handle = e->kernel(k_opcode, instructions, e->mid_active ? e->mid_words : e->words, a, *e->bo_b, *e->bo_c);
+    auto & instructions = e->low_active ? *e->low_bo_i : e->mid_active ? *e->mid_bo_i : *e->bo_i;
+    const uint32_t words = e->low_active ? e->low_words : e->mid_active ? e->mid_words : e->words;
+    auto handle = e->kernel(k_opcode, instructions, words, a, *e->bo_b, *e->bo_c);
     if (handle.wait() != ERT_CMD_STATE_COMPLETED) {
         throw std::runtime_error("B1 XRT dispatch did not complete successfully");
     }
