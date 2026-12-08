@@ -115,6 +115,7 @@ static const struct b1_artifact_fingerprint b1_fingerprints[] = {
     { "attn_qkv.xclbin",        64,  70508, 0xda156100u },
     { "ffn_down.insts.bin",     64,  32336, 0xee8be2f7u },
     { "ffn_down.xclbin",        64,  70508, 0x918275e5u },
+    { "ffn_down.xclbin",       128,  71790, 0xa4ca4ab5u },   // parametric (aot/b1param)
     { "ffn_gate.insts.bin",     64, 116368, 0x4ea42bdfu },
     { "ffn_gate.xclbin",        64,  70508, 0x82705402u },
     // N = 128, aot/b1n128 -- the small-server rung. One rung at a time: mixing 512 and 128
@@ -124,6 +125,7 @@ static const struct b1_artifact_fingerprint b1_fingerprints[] = {
     { "attn_qkv.insts.bin", 128, 103440, 0x37ccc470u },
     { "attn_qkv.xclbin", 128, 73070, 0x3cd65ea8u },
     { "ffn_down.insts.bin", 128, 32336, 0x2060d02bu },
+    { "ffn_down.insts.bin", 128, 32336, 0xa26ce8ebu },   // parametric (aot/b1param)
     { "ffn_down.xclbin", 128, 73070, 0xbd2dc539u },
     { "ffn_gate.insts.bin", 128, 116368, 0x761ff843u },
     { "ffn_gate.xclbin", 128, 73070, 0x4b7825c8u },
