@@ -64,6 +64,19 @@ struct ggml_xdna_b1_route {
     bool act_f32;        // activations arrive as F32 and must be converted per call
 };
 
+static inline int64_t ggml_xdna_b1_artifact_n(int64_t n) {
+    // The smallest rung that covers n, but only above that rung's break-even: a rung of A rows
+    // pays for itself above N > 0.41*A, measured 2.8 us/row here against 6.8 us/row on the CPU.
+    // Below it the node is better left to the CPU, which happens by returning n unchanged -- no
+    // rung equals it, so the gate refuses and the CPU runs the real rows instead of the padded ones.
+    static const int64_t rungs[] = { B1_N_MIN, B1_N_MID, B1_N };
+    for (size_t i = 0; i < sizeof(rungs)/sizeof(rungs[0]); ++i) {
+        if (n <= rungs[i]) {
+            return n > (rungs[i] * 41) / 100 ? rungs[i] : n;
+        }
+    }
+    return n;
+}
 // Answers whether the route can run this node, and fills `out` when it can.
 static inline bool ggml_xdna_b1_route_of(const ggml_tensor * op, ggml_xdna_b1_route * out) {
     if (op->op != GGML_OP_MUL_MAT) {
@@ -104,7 +117,7 @@ static inline bool ggml_xdna_b1_route_of(const ggml_tensor * op, ggml_xdna_b1_ro
         return false;
     }
     // shape and batch, from the one table
-    const char * tag = b1_route_tag(w->ne[1], w->ne[0], d->ne[1]);
+    const char * tag = b1_route_tag(w->ne[1], w->ne[0], ggml_xdna_b1_artifact_n(d->ne[1]));
     if (tag == NULL || a->ne[1] != d->ne[1]) {
         return false;
     }
@@ -138,7 +151,7 @@ static inline const char * ggml_xdna_b1_refusal(const ggml_tensor * op) {
         a->ne[2] != 1 || a->ne[3] != 1 ||
         op->ne[2] != 1 || op->ne[3] != 1)       return "extra batch dimensions";
     if (op->ne[0] != w->ne[1])                  return "output rows != weight rows";
-    if (b1_route_tag(w->ne[1], w->ne[0], op->ne[1]) == NULL)
+    if (b1_route_tag(w->ne[1], w->ne[0], ggml_xdna_b1_artifact_n(op->ne[1])) == NULL)
                                                 return "shape or batch not in the table (N must be 64 or 512)";
     if (a->ne[1] != op->ne[1])                  return "activation N != output N";
     return NULL;
