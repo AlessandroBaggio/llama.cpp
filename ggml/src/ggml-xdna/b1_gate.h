@@ -86,7 +86,15 @@ static inline int64_t ggml_xdna_b1_artifact_n(int64_t n) {
     // Below it the node is better left to the CPU, which happens by returning n unchanged -- no
     // rung equals it, so the gate refuses and the CPU runs the real rows instead of the padded ones.
     static const int64_t rungs[] = { B1_N_MIN, B1_N_LOW, B1_N_MID, B1_N };
+    // 128 is not free: a graph that also has 512 chunks needs a second engine per shape, i.e.
+    // eight contexts, and the device refuses the sixth (measured: a 585-token prompt aborted at
+    // llama_decode ret=-3). So it is opt-in, for runs that keep every ubatch at or below 128.
+    const char * rung128 = std::getenv("GGML_XDNA_B1_RUNG128");
+    const bool want128 = rung128 != nullptr && rung128[0] == '1';
     for (size_t i = 0; i < sizeof(rungs)/sizeof(rungs[0]); ++i) {
+        if (rungs[i] == B1_N_LOW && !want128) {
+            continue;
+        }
         if (n <= rungs[i]) {
             return n > (rungs[i] * 41) / 100 ? rungs[i] : -1;
         }
